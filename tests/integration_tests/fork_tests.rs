@@ -57,8 +57,8 @@ mod tests {
     }
 
     /// The whole production beacon-shipping flow, against real bytecode:
-    /// create (real component factories) -> failed register (real revert
-    /// from the un-adopted registry) -> register (after impersonated
+    /// create (real component factories) -> refused register (the real
+    /// registry's owner is not ours) -> register (after impersonated
     /// ownership handover) -> ECDSA update (real verifier) -> perp deploy
     /// (real createPerp module-struct encoding + PerpCreated decode).
     #[tokio::test]
@@ -90,16 +90,14 @@ mod tests {
         let wired_verifier = beacon_contract.verifier().call().await.expect("verifier()");
         assert_eq!(wired_verifier, verifier);
 
-        // --- Deliberate revert: register against the registry while its  ---
-        // --- owner is still the real testnet beaconator wallet           ---
+        // --- Refused: register while the registry's owner is still the  ---
+        // --- real testnet EOA, which is neither a Safe nor a pool wallet ---
         let err = register_beacon_with_registry(&app_state, beacon, addresses.perpcity_registry)
             .await
-            .expect_err("register must revert while we are not the registry owner");
+            .expect_err("register must be refused while we are not the registry owner");
         assert!(
-            err.to_lowercase().contains("unauthorized")
-                || err.contains("0x82b42900") // solady Ownable.Unauthorized selector
-                || err.to_lowercase().contains("revert"),
-            "expected a decoded ownership revert, got: {err}"
+            err.contains("neither the configured Safe") && err.contains("nor a pool wallet"),
+            "expected the registry-owner refusal, got: {err}"
         );
 
         // --- Adopt the registry (impersonated handover), then register ---
