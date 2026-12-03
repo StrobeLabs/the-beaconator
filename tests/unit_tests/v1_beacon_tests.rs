@@ -9,8 +9,8 @@ use the_beaconator::services::beacon::v1::{
 };
 use the_beaconator::services::perp::ContractErrorDecoder;
 use the_beaconator::services::perp::v1::{
-    CREATE_FRESHNESS_MARGIN_SECS, DeployV1PerpParams, MIN_V1_LATENCY_SECS, check_fresh_for_create,
-    MIN_TAKER_INIT_MARGIN, check_margin_ratios_module, resolve_margin_ratios_module,
+    CREATE_FRESHNESS_MARGIN_SECS, DeployV1PerpParams, MIN_TAKER_INIT_MARGIN, MIN_V1_LATENCY_SECS,
+    check_fresh_for_create, check_margin_ratios_module, resolve_margin_ratios_module,
     validate_params,
 };
 
