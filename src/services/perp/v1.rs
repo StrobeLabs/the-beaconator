@@ -82,8 +82,8 @@ pub fn validate_params(p: &DeployV1PerpParams) -> Result<(), String> {
 pub const MIN_TAKER_INIT_MARGIN: u32 = 100_000;
 
 /// Checks the live values of the MarginRatios module a new perp will use: taker leverage at
-/// most 10x, and on production the module owner is the Safe (the owner can schedule new
-/// ratios for every market on the module).
+/// most 10x, and, for a requested module on production, the module owner is the Safe (the
+/// owner can schedule new ratios for every market on the module).
 pub fn check_margin_ratios_module(
     module: Address,
     taker_init: u32,
@@ -150,8 +150,12 @@ pub async fn deploy_v1_perp_for_beacon(
         &v1.margin_ratios_allowed,
         p.margin_ratios_module,
     )?;
+    // The owner check applies to a requested (tier) module only. The default module is
+    // the deployment's own; checking it here could stop every v1 create on production if
+    // its owner is not SAFE_ADDRESS. The 10x stop applies to every module.
     let production = crate::routes::wallet::is_production_chain(state.provider.chain_id);
-    let required_owner = match (&state.contracts.safe, production) {
+    let requested = p.margin_ratios_module.is_some();
+    let required_owner = match (&state.contracts.safe, production && requested) {
         (_, false) => None,
         (Some(safe), true) => Some(safe.address),
         (None, true) => return Err("production needs SAFE_ADDRESS for the module check".into()),
