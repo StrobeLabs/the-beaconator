@@ -359,6 +359,11 @@ pub struct V1Contracts {
     pub margin_ratios_module: Address,
     pub price_impact_module: Address,
     pub pricing_module: Address,
+    /// Other MarginRatios modules a v1 perp may name at creation (env
+    /// `V1_MARGIN_RATIOS_ALLOWED`, comma-separated), for markets with a different leverage
+    /// tier. `margin_ratios_module` is always allowed. Anything else is refused, so a typo
+    /// cannot create a market with the wrong leverage.
+    pub margin_ratios_allowed: Vec<Address>,
 }
 
 #[derive(Clone)]

@@ -256,4 +256,6 @@ pub struct DeployV1PerpForBeaconResponse {
     pub tick: i32,
     pub salt: String,
     pub transaction_hash: String,
+    /// The MarginRatios module the perp was created with.
+    pub margin_ratios_module: String,
 }

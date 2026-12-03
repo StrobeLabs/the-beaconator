@@ -35,6 +35,9 @@ pub struct DeployV1PerpParams {
     pub withdrawal_capacity: u128,
     pub withdrawal_refill_per_second: u128,
     pub withdrawal_challenge_window: u64,
+    /// MarginRatios module for this market. `None` = the configured default. Set at
+    /// creation, so the market never trades on the wrong leverage, not even for one block.
+    pub margin_ratios_module: Option<Address>,
 }
 
 pub struct DeployedV1Perp {
@@ -45,6 +48,7 @@ pub struct DeployedV1Perp {
     pub sqrt_price_x96: alloy::primitives::U256,
     pub tick: i32,
     pub tx_hash: B256,
+    pub margin_ratios_module: Address,
 }
 
 /// Input checks that need no chain read.
@@ -73,6 +77,23 @@ pub fn validate_params(p: &DeployV1PerpParams) -> Result<(), String> {
     Ok(())
 }
 
+/// The MarginRatios module a new perp gets: the default when none is asked for, else the
+/// asked module if it is the default or on the allowlist. Anything else is an error.
+pub fn resolve_margin_ratios_module(
+    default: Address,
+    allowed: &[Address],
+    requested: Option<Address>,
+) -> Result<Address, String> {
+    match requested {
+        None => Ok(default),
+        Some(m) if m == default || allowed.contains(&m) => Ok(m),
+        Some(m) => Err(format!(
+            "margin_ratios_module {m} is not the default ({default}) and not in \
+             V1_MARGIN_RATIOS_ALLOWED"
+        )),
+    }
+}
+
 /// createPerp reads the beacon with the perp latency. Refuse before any gas is spent when
 /// the beacon will not still be fresh at inclusion.
 pub fn check_fresh_for_create(age_secs: u64, latency: u32) -> Result<(), String> {
@@ -95,6 +116,11 @@ pub async fn deploy_v1_perp_for_beacon(
         .as_ref()
         .ok_or("v1 is not configured: set the V1_* address env vars")?;
     validate_params(&p)?;
+    let margin_ratios = resolve_margin_ratios_module(
+        v1.margin_ratios_module,
+        &v1.margin_ratios_allowed,
+        p.margin_ratios_module,
+    )?;
 
     let reading = beacon_v1::read_index(&*state.provider.read_provider, p.beacon).await?;
     let (VerifierKind::V1, Some(updated_at)) = (reading.kind, reading.updated_at) else {
@@ -123,7 +149,7 @@ pub async fn deploy_v1_perp_for_beacon(
         beacon: p.beacon,
         fees: v1.fees_module,
         funding: v1.funding_module,
-        marginRatios: v1.margin_ratios_module,
+        marginRatios: margin_ratios,
         priceImpact: v1.price_impact_module,
         pricing: v1.pricing_module,
     };
@@ -194,6 +220,7 @@ pub async fn deploy_v1_perp_for_beacon(
         sqrt_price_x96: alloy::primitives::U256::from(event.sqrtPriceX96),
         tick: event.tick.as_i32(),
         tx_hash: receipt.transaction_hash,
+        margin_ratios_module: margin_ratios,
     })
 }
 

@@ -162,7 +162,8 @@ fn parse_u128(field: &str, raw: &str) -> Result<u128, Status> {
 /// Deploys a v1 perp (perpcity-contracts v1.0.0) for a v1 beacon.
 ///
 /// Calls `PerpFactory.createPerp(owner, governor, modules, emaWindow, latency, salt,
-/// withdrawalConfig)` on the v1 factory with the v1 modules from the `V1_*` env vars. The
+/// withdrawalConfig)` on the v1 factory with the v1 modules from the `V1_*` env vars, or a
+/// requested MarginRatios module from `V1_MARGIN_RATIOS_ALLOWED` (the leverage tier). The
 /// factory reads the beacon with `latency`, so this route first checks that the beacon is
 /// younger than `latency` minus 120 s. `/deploy_perp_for_beacon` stays the old-factory path.
 #[openapi(tag = "Perpetual")]
@@ -184,6 +185,11 @@ pub async fn deploy_v1_perp_for_beacon_endpoint(
         "withdrawal_refill_per_second",
         &request.withdrawal_refill_per_second,
     )?;
+    let margin_ratios_module = request
+        .margin_ratios_module
+        .as_deref()
+        .map(|m| parse_address("margin_ratios_module", m))
+        .transpose()?;
     let salt = match request.salt.as_deref() {
         Some(s) => FixedBytes::<32>::from_str(s).map_err(|e| {
             tracing::error!("Invalid salt '{s}': {e} (expected 32-byte hex)");
@@ -193,19 +199,28 @@ pub async fn deploy_v1_perp_for_beacon_endpoint(
         // msg.sender (keccak256(msg.sender, salt)) and this route sends from any pool wallet,
         // so a retry from another wallet does NOT revert: it creates a second market. Pass an
         // explicit salt and check the first result before a retry.
-        None => keccak256(
-            (
-                beacon,
-                owner,
-                governor,
-                request.ema_window,
-                request.latency,
-                withdrawal_capacity,
-                withdrawal_refill_per_second,
-                request.withdrawal_challenge_window,
-            )
-                .abi_encode(),
-        ),
+        None => {
+            let base = keccak256(
+                (
+                    beacon,
+                    owner,
+                    governor,
+                    request.ema_window,
+                    request.latency,
+                    withdrawal_capacity,
+                    withdrawal_refill_per_second,
+                    request.withdrawal_challenge_window,
+                )
+                    .abi_encode(),
+            );
+            // A request without a module keeps the old salt, so its retries stay
+            // idempotent across this change. A module goes into the salt, so the same
+            // market with another leverage tier is a different salt.
+            match margin_ratios_module {
+                None => base,
+                Some(m) => keccak256((base, m).abi_encode()),
+            }
+        }
     };
     let params = DeployV1PerpParams {
         beacon,
@@ -217,6 +232,7 @@ pub async fn deploy_v1_perp_for_beacon_endpoint(
         withdrawal_capacity,
         withdrawal_refill_per_second,
         withdrawal_challenge_window: request.withdrawal_challenge_window,
+        margin_ratios_module,
     };
     if let Err(e) = crate::services::perp::v1::validate_params(&params) {
         tracing::error!("Invalid v1 perp request: {e}");
@@ -239,6 +255,7 @@ pub async fn deploy_v1_perp_for_beacon_endpoint(
                     tick: perp.tick,
                     salt: format!("{salt:#x}"),
                     transaction_hash: format!("{:#x}", perp.tx_hash),
+                    margin_ratios_module: format!("{:#x}", perp.margin_ratios_module),
                 }),
                 message: "v1 perp deployed".to_string(),
             }))

@@ -156,6 +156,24 @@ const V1_ADDRESS_VARS: [&str; 8] = [
     "V1_PRICING_MODULE_ADDRESS",
 ];
 
+/// Parse an optional comma-separated address list. Unset or blank = empty. A malformed
+/// entry fails startup: a typo must not silently drop an address.
+fn parse_address_list(key: &str) -> Vec<Address> {
+    std::env::var(key)
+        .ok()
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    Address::from_str(s)
+                        .unwrap_or_else(|e| panic!("Failed to parse {key} entry '{s}': {e}"))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Load the v1 addresses. None set: v1 is off (`None`). All set: `Some`. Some set: startup
 /// fails, because a half-configured v1 could create a perp with a wrong module.
 fn load_v1_contracts() -> Option<models::V1Contracts> {
@@ -191,6 +209,7 @@ fn load_v1_contracts() -> Option<models::V1Contracts> {
         margin_ratios_module: addr(5),
         price_impact_module: addr(6),
         pricing_module: addr(7),
+        margin_ratios_allowed: parse_address_list("V1_MARGIN_RATIOS_ALLOWED"),
     };
     tracing::info!("v1 deployment configured: {:?}", v1);
     Some(v1)
@@ -242,7 +261,8 @@ fn audit_environment() {
         "USDC_ADDRESS",
     ];
     // Comma-separated address lists; each entry must parse as an Address.
-    const ADDRESS_LIST_VARS_OPTIONAL: &[&str] = &["LEGACY_PERP_FACTORY_ADDRESSES"];
+    const ADDRESS_LIST_VARS_OPTIONAL: &[&str] =
+        &["LEGACY_PERP_FACTORY_ADDRESSES", "V1_MARGIN_RATIOS_ALLOWED"];
     const ADDRESS_VARS_OPTIONAL: &[&str] = &[
         // v1 deployment (perpcity-contracts v1.0.0, beacons f762da1); all or none, see
         // `load_v1_contracts`.

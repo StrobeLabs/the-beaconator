@@ -10,7 +10,7 @@ use the_beaconator::services::beacon::v1::{
 use the_beaconator::services::perp::ContractErrorDecoder;
 use the_beaconator::services::perp::v1::{
     CREATE_FRESHNESS_MARGIN_SECS, DeployV1PerpParams, MIN_V1_LATENCY_SECS, check_fresh_for_create,
-    validate_params,
+    resolve_margin_ratios_module, validate_params,
 };
 
 fn word(v: u64) -> [u8; 32] {
@@ -134,6 +134,7 @@ fn params() -> DeployV1PerpParams {
         withdrawal_capacity: 0,
         withdrawal_refill_per_second: 0,
         withdrawal_challenge_window: 86_400,
+        margin_ratios_module: None,
     }
 }
 
@@ -156,6 +157,22 @@ fn unit_tests_v1_create_perp_params_are_checked() {
     let mut p = params();
     p.governor = Address::ZERO;
     assert!(validate_params(&p).is_err());
+}
+
+#[test]
+fn unit_tests_v1_margin_ratios_module_is_default_or_allowlisted() {
+    let default = Address::repeat_byte(0x10);
+    let five_x = Address::repeat_byte(0x05);
+    let typo = Address::repeat_byte(0x66);
+    let allowed = [five_x];
+
+    assert_eq!(resolve_margin_ratios_module(default, &allowed, None), Ok(default));
+    assert_eq!(resolve_margin_ratios_module(default, &allowed, Some(default)), Ok(default));
+    assert_eq!(resolve_margin_ratios_module(default, &allowed, Some(five_x)), Ok(five_x));
+    let err = resolve_margin_ratios_module(default, &allowed, Some(typo)).unwrap_err();
+    assert!(err.contains("V1_MARGIN_RATIOS_ALLOWED"), "{err}");
+    // An empty allowlist allows only the default.
+    assert!(resolve_margin_ratios_module(default, &[], Some(five_x)).is_err());
 }
 
 #[test]

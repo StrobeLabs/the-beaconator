@@ -451,4 +451,9 @@ pub struct DeployV1PerpForBeaconRequest {
     pub withdrawal_refill_per_second: String,
     /// Challenge window in seconds (uint48, non-zero).
     pub withdrawal_challenge_window: u64,
+    /// Optional MarginRatios module (the leverage tier). Omit for the default
+    /// `V1_MARGIN_RATIOS_MODULE_ADDRESS`. Any other value must be in
+    /// `V1_MARGIN_RATIOS_ALLOWED`.
+    #[serde(default)]
+    pub margin_ratios_module: Option<String>,
 }
