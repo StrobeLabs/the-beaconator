@@ -166,9 +166,18 @@ fn unit_tests_v1_margin_ratios_module_is_default_or_allowlisted() {
     let typo = Address::repeat_byte(0x66);
     let allowed = [five_x];
 
-    assert_eq!(resolve_margin_ratios_module(default, &allowed, None), Ok(default));
-    assert_eq!(resolve_margin_ratios_module(default, &allowed, Some(default)), Ok(default));
-    assert_eq!(resolve_margin_ratios_module(default, &allowed, Some(five_x)), Ok(five_x));
+    assert_eq!(
+        resolve_margin_ratios_module(default, &allowed, None),
+        Ok(default)
+    );
+    assert_eq!(
+        resolve_margin_ratios_module(default, &allowed, Some(default)),
+        Ok(default)
+    );
+    assert_eq!(
+        resolve_margin_ratios_module(default, &allowed, Some(five_x)),
+        Ok(five_x)
+    );
     let err = resolve_margin_ratios_module(default, &allowed, Some(typo)).unwrap_err();
     assert!(err.contains("V1_MARGIN_RATIOS_ALLOWED"), "{err}");
     // An empty allowlist allows only the default.
