@@ -83,6 +83,7 @@ mod root_sol_interfaces {
         function registerBeacon(address beacon) external;
         function unregisterBeacon(address beacon) external;
         function isBeaconRegistered(address beacon) external view returns (bool);
+        function owner() external view returns (address);
     }
 
     #[sol(rpc)]

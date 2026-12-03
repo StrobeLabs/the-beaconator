@@ -400,3 +400,48 @@ fn test_transaction_hash_edge_cases() {
         assert!(result.is_err(), "Should have failed to parse: {hash_str}");
     }
 }
+
+mod registry_route {
+    use alloy::primitives::{Address, address};
+    use the_beaconator::services::beacon::core::{RegistryRoute, route_registry_change};
+
+    const REGISTRY: Address = address!("0xAA0B2AB577D75bC8ED5380752b612a04896d6f10");
+    const SAFE: Address = address!("0x6D826eD4097b19373b11aca5B00F378Af61C13e7");
+    const POOL_WALLET: Address = address!("0xEFb84aF40C93a7E43905cF97727fcdd818451A8d");
+    const SIGNER_EOA: Address = address!("0x93F109C9d616282adA002453B9cBc4dF22411eaB");
+
+    #[test]
+    fn safe_owned_registry_goes_through_the_safe() {
+        let route = route_registry_change(REGISTRY, Some(SAFE), Some(SAFE), &[POOL_WALLET]);
+        assert_eq!(route, Ok(RegistryRoute::Safe));
+    }
+
+    #[test]
+    fn pool_owned_registry_sends_from_that_wallet_even_with_a_safe() {
+        let route = route_registry_change(REGISTRY, Some(POOL_WALLET), Some(SAFE), &[POOL_WALLET]);
+        assert_eq!(route, Ok(RegistryRoute::Wallet(POOL_WALLET)));
+    }
+
+    #[test]
+    fn registry_owned_by_a_key_outside_the_pool_is_refused_by_name() {
+        let err = route_registry_change(REGISTRY, Some(SIGNER_EOA), Some(SAFE), &[POOL_WALLET])
+            .unwrap_err();
+        assert!(
+            err.contains("0x93f109c9d616282ada002453b9cbc4df22411eab"),
+            "{err}"
+        );
+        assert!(err.contains("neither the configured Safe"), "{err}");
+    }
+
+    #[test]
+    fn unreadable_owner_keeps_the_safe_when_one_is_configured() {
+        let route = route_registry_change(REGISTRY, None, Some(SAFE), &[POOL_WALLET]);
+        assert_eq!(route, Ok(RegistryRoute::Safe));
+    }
+
+    #[test]
+    fn unreadable_owner_without_a_safe_uses_any_pool_wallet() {
+        let route = route_registry_change(REGISTRY, None, None, &[POOL_WALLET]);
+        assert_eq!(route, Ok(RegistryRoute::AnyWallet));
+    }
+}

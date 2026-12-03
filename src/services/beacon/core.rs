@@ -14,6 +14,7 @@ use crate::services::beacon::verifiable::deploy_identity_beacon;
 use crate::services::safe::{SafeCall, SafeTransactionService};
 use crate::services::transaction::events::parse_index_updated_event;
 use crate::services::transaction::execution::send_with_nonce_retry;
+use crate::services::wallet::WalletHandle;
 
 /// Outcome of a beacon registration attempt.
 #[derive(Debug)]
@@ -35,6 +36,91 @@ pub enum UnregistrationOutcome {
     SafeProposed(B256),
     /// Transaction was submitted and confirmed on-chain.
     OnChainConfirmed(B256),
+}
+
+/// How an owner-only registry change (register / unregister) has to be sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegistryRoute {
+    /// The configured Safe owns the registry: propose a multisig transaction.
+    Safe,
+    /// This pool wallet owns the registry: send from it directly.
+    Wallet(Address),
+    /// The owner could not be read and no Safe is configured: send from any pool wallet.
+    AnyWallet,
+}
+
+/// Pick the route for a registry change from the registry's owner.
+///
+/// `safe` is the configured Safe (only when its transaction service is configured too),
+/// `pool` the gas-payer wallets. The `PRIVATE_KEY` signer is never a route: it signs
+/// digests only and never sends transactions. When the owner cannot be read, the route
+/// falls back to the Safe if one is configured, else to any pool wallet.
+pub fn route_registry_change(
+    registry: Address,
+    owner: Option<Address>,
+    safe: Option<Address>,
+    pool: &[Address],
+) -> Result<RegistryRoute, String> {
+    let Some(owner) = owner else {
+        return Ok(if safe.is_some() {
+            RegistryRoute::Safe
+        } else {
+            RegistryRoute::AnyWallet
+        });
+    };
+    if safe == Some(owner) {
+        return Ok(RegistryRoute::Safe);
+    }
+    if pool.contains(&owner) {
+        return Ok(RegistryRoute::Wallet(owner));
+    }
+    let safe = safe.map_or_else(|| "none".to_string(), |s| format!("{s:#x}"));
+    Err(format!(
+        "Registry {registry:#x} is owned by {owner:#x}, which is neither the configured Safe \
+         ({safe}) nor a pool wallet: transfer the registry's ownership to one of them"
+    ))
+}
+
+/// Read the registry owner and pick the route for an owner-only change.
+async fn registry_route(state: &AppState, registry: Address) -> Result<RegistryRoute, String> {
+    let owner = match IBeaconRegistry::new(registry, &*state.provider.read_provider)
+        .owner()
+        .call()
+        .await
+    {
+        Ok(owner) => Some(owner),
+        Err(e) => {
+            tracing::warn!("Could not read owner of registry {registry}: {e}");
+            None
+        }
+    };
+    let safe = state
+        .contracts
+        .safe
+        .as_ref()
+        .filter(|safe| safe.tx_service_url.is_some())
+        .map(|safe| safe.address);
+    let route = route_registry_change(
+        registry,
+        owner,
+        safe,
+        &state.wallets.manager.signer_addresses(),
+    )?;
+    tracing::info!("Registry {registry} owner {owner:?}: routing change via {route:?}");
+    Ok(route)
+}
+
+/// Lock the pool wallet a registry route names.
+async fn acquire_registry_wallet(
+    state: &AppState,
+    route: RegistryRoute,
+) -> Result<WalletHandle, String> {
+    let manager = &state.wallets.manager;
+    match route {
+        RegistryRoute::Wallet(owner) => manager.acquire_specific_wallet(&owner).await,
+        _ => manager.acquire_any_wallet().await,
+    }
+    .map_err(|e| format!("Failed to acquire wallet: {e}"))
 }
 
 /// Create an IdentityBeacon with an ECDSA verifier.
@@ -218,8 +304,11 @@ pub async fn register_beacon_with_registry(
         }
     }
 
-    // If Safe is configured, propose via Safe instead of direct execution
-    if let Some(safe) = &state.contracts.safe
+    // The registry owner decides the route: a Safe-owned registry gets a multisig
+    // proposal, a pool-wallet-owned one a direct send from that wallet.
+    let route = registry_route(state, registry_address).await?;
+    if route == RegistryRoute::Safe
+        && let Some(safe) = &state.contracts.safe
         && let Some(safe_url) = &safe.tx_service_url
     {
         tracing::info!(
@@ -272,13 +361,7 @@ pub async fn register_beacon_with_registry(
         return Ok(RegistrationOutcome::SafeProposed(safe_tx_hash));
     }
 
-    // Acquire a wallet from the pool
-    let wallet_handle = state
-        .wallets
-        .manager
-        .acquire_any_wallet()
-        .await
-        .map_err(|e| format!("Failed to acquire wallet: {e}"))?;
+    let wallet_handle = acquire_registry_wallet(state, route).await?;
 
     let wallet_address = wallet_handle.address();
     tracing::info!("Acquired wallet {} for beacon registration", wallet_address);
@@ -518,10 +601,10 @@ async fn confirm_tx_on_chain(
 /// Unregister (remove) a beacon from a registry.
 ///
 /// Mirrors [`register_beacon_with_registry`] with an inverted pre-check: a beacon that is
-/// not registered is a no-op. If a Safe is configured the removal is proposed as a multisig
-/// transaction (the on-chain registry owner is a Safe on both live networks, so the removal
-/// only takes effect once signers execute the proposal); otherwise it is executed directly
-/// with a pool wallet (local / non-Safe environments only).
+/// not registered is a no-op. The registry owner picks the route (see
+/// [`route_registry_change`]): a Safe-owned registry gets a multisig proposal, which only
+/// takes effect once signers execute it; a pool-wallet-owned one a direct send from that
+/// wallet.
 pub async fn unregister_beacon_with_registry(
     state: &AppState,
     beacon_address: Address,
@@ -546,8 +629,9 @@ pub async fn unregister_beacon_with_registry(
         return Ok(UnregistrationOutcome::AlreadyUnregistered);
     }
 
-    // If a Safe is configured, propose via Safe instead of direct execution.
-    if let Some(safe) = &state.contracts.safe
+    let route = registry_route(state, registry_address).await?;
+    if route == RegistryRoute::Safe
+        && let Some(safe) = &state.contracts.safe
         && let Some(safe_url) = &safe.tx_service_url
     {
         tracing::info!(
@@ -600,13 +684,7 @@ pub async fn unregister_beacon_with_registry(
         return Ok(UnregistrationOutcome::SafeProposed(safe_tx_hash));
     }
 
-    // Acquire a wallet from the pool for direct execution (local / non-Safe environments).
-    let wallet_handle = state
-        .wallets
-        .manager
-        .acquire_any_wallet()
-        .await
-        .map_err(|e| format!("Failed to acquire wallet: {e}"))?;
+    let wallet_handle = acquire_registry_wallet(state, route).await?;
 
     let wallet_address = wallet_handle.address();
     tracing::info!(
