@@ -46,7 +46,7 @@ fn no_funds_moved(status: Status, message: String) -> (Status, Json<ApiResponse<
 /// allow-list (Arbitrum Sepolia = 421614, Anvil default = 31337) is treated as production
 /// so a future mainnet addition fails closed instead of accidentally unlocking the funding
 /// endpoint.
-fn is_production_chain(chain_id: u64) -> bool {
+pub(crate) fn is_production_chain(chain_id: u64) -> bool {
     !matches!(chain_id, 421614 | 31337)
 }
 

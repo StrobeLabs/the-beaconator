@@ -13,7 +13,7 @@ use tokio::time::timeout;
 
 use super::validation::try_decode_revert_reason;
 use crate::models::AppState;
-use crate::routes::{IPerpFactoryV1, IPerpGuardHookV1, IPerpV1};
+use crate::routes::{IMarginRatiosV1, IPerpFactoryV1, IPerpGuardHookV1, IPerpV1};
 use crate::services::beacon::v1::{self as beacon_v1, VerifierKind};
 use crate::services::transaction::execution::send_with_nonce_retry;
 
@@ -77,6 +77,35 @@ pub fn validate_params(p: &DeployV1PerpParams) -> Result<(), String> {
     Ok(())
 }
 
+/// Smallest taker initial margin ratio (1e6 scale) a new v1 perp may get: 100000 = 10%, so
+/// at most 10x. A stop on the module's live ratios, independent of the allowlist.
+pub const MIN_TAKER_INIT_MARGIN: u32 = 100_000;
+
+/// Checks the live values of the MarginRatios module a new perp will use: taker leverage at
+/// most 10x, and on production the module owner is the Safe (the owner can schedule new
+/// ratios for every market on the module).
+pub fn check_margin_ratios_module(
+    module: Address,
+    taker_init: u32,
+    module_owner: Address,
+    required_owner: Option<Address>,
+) -> Result<(), String> {
+    if taker_init < MIN_TAKER_INIT_MARGIN {
+        return Err(format!(
+            "MarginRatios module {module} has taker init {taker_init} (1e6 scale), above 10x \
+             leverage; the smallest allowed is {MIN_TAKER_INIT_MARGIN}"
+        ));
+    }
+    if let Some(required) = required_owner
+        && module_owner != required
+    {
+        return Err(format!(
+            "MarginRatios module {module} is owned by {module_owner}, not the Safe {required}"
+        ));
+    }
+    Ok(())
+}
+
 /// The MarginRatios module a new perp gets: the default when none is asked for, else the
 /// asked module if it is the default or on the allowlist. Anything else is an error.
 pub fn resolve_margin_ratios_module(
@@ -120,6 +149,29 @@ pub async fn deploy_v1_perp_for_beacon(
         v1.margin_ratios_module,
         &v1.margin_ratios_allowed,
         p.margin_ratios_module,
+    )?;
+    let production = crate::routes::wallet::is_production_chain(state.provider.chain_id);
+    let required_owner = match (&state.contracts.safe, production) {
+        (_, false) => None,
+        (Some(safe), true) => Some(safe.address),
+        (None, true) => return Err("production needs SAFE_ADDRESS for the module check".into()),
+    };
+    let ratios_module = IMarginRatiosV1::new(margin_ratios, &*state.provider.read_provider);
+    let taker = ratios_module
+        .takerMarginRatios()
+        .call()
+        .await
+        .map_err(|e| format!("Failed to read takerMarginRatios of {margin_ratios}: {e}"))?;
+    let module_owner = ratios_module
+        .owner()
+        .call()
+        .await
+        .map_err(|e| format!("Failed to read owner of {margin_ratios}: {e}"))?;
+    check_margin_ratios_module(
+        margin_ratios,
+        taker.init.to::<u32>(),
+        module_owner,
+        required_owner,
     )?;
 
     let reading = beacon_v1::read_index(&*state.provider.read_provider, p.beacon).await?;

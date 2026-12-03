@@ -274,6 +274,14 @@ mod root_sol_interfaces {
         function poolId() external view returns (bytes32);
     }
 
+    // MarginRatios module at perpcity-contracts v1.0.0. Ratios are scaled by 1e6: a taker
+    // init of 100000 (10%) is 10x leverage.
+    #[sol(rpc)]
+    interface IMarginRatiosV1 {
+        function takerMarginRatios() external view returns (uint24 init, uint24 liq, uint24 backstop);
+        function owner() external view returns (address);
+    }
+
     // Perp: per-market contract created by PerpFactory.createPerp. Each market has its own
     // Perp instance with its own ERC721 position NFTs and Uniswap V4 pool.
     #[sol(rpc)]
@@ -338,8 +346,9 @@ mod root_sol_interfaces {
 }
 pub use root_sol_interfaces::{
     IBeacon, IBeaconRegistry, IBeaconV1, ICallerBound, ICompositeBeacon, IERC20, IEcdsaVerifier,
-    IEcdsaVerifierFactory, IEcdsaVerifierV1, IIdentityFactory, IMulticall3, IPerp, IPerpFactory,
-    IPerpFactoryV1, IPerpGuardHookV1, IPerpV1, ITestnetUSDC, IWeightedSumCompositeFactory,
+    IEcdsaVerifierFactory, IEcdsaVerifierV1, IIdentityFactory, IMarginRatiosV1, IMulticall3, IPerp,
+    IPerpFactory, IPerpFactoryV1, IPerpGuardHookV1, IPerpV1, ITestnetUSDC,
+    IWeightedSumCompositeFactory,
 };
 
 // Separate module for LBCGBMFactory to allow clippy::too_many_arguments on generated code

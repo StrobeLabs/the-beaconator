@@ -10,7 +10,8 @@ use the_beaconator::services::beacon::v1::{
 use the_beaconator::services::perp::ContractErrorDecoder;
 use the_beaconator::services::perp::v1::{
     CREATE_FRESHNESS_MARGIN_SECS, DeployV1PerpParams, MIN_V1_LATENCY_SECS, check_fresh_for_create,
-    resolve_margin_ratios_module, validate_params,
+    MIN_TAKER_INIT_MARGIN, check_margin_ratios_module, resolve_margin_ratios_module,
+    validate_params,
 };
 
 fn word(v: u64) -> [u8; 32] {
@@ -182,6 +183,24 @@ fn unit_tests_v1_margin_ratios_module_is_default_or_allowlisted() {
     assert!(err.contains("V1_MARGIN_RATIOS_ALLOWED"), "{err}");
     // An empty allowlist allows only the default.
     assert!(resolve_margin_ratios_module(default, &[], Some(five_x)).is_err());
+}
+
+#[test]
+fn unit_tests_v1_margin_ratios_module_stops_above_10x_and_foreign_owner() {
+    let module = Address::repeat_byte(0x05);
+    let safe = Address::repeat_byte(0x5a);
+    let other = Address::repeat_byte(0x99);
+
+    // 5x (200000) and exactly 10x (100000) pass; 20x (50000) stops.
+    assert!(check_margin_ratios_module(module, 200_000, safe, Some(safe)).is_ok());
+    assert!(check_margin_ratios_module(module, MIN_TAKER_INIT_MARGIN, safe, Some(safe)).is_ok());
+    let err = check_margin_ratios_module(module, 50_000, safe, Some(safe)).unwrap_err();
+    assert!(err.contains("above 10x"), "{err}");
+
+    // Production: the module owner must be the Safe. Testnet: no owner check.
+    let err = check_margin_ratios_module(module, 200_000, other, Some(safe)).unwrap_err();
+    assert!(err.contains("not the Safe"), "{err}");
+    assert!(check_margin_ratios_module(module, 200_000, other, None).is_ok());
 }
 
 #[test]
