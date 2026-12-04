@@ -210,6 +210,7 @@ fn load_v1_contracts() -> Option<models::V1Contracts> {
         price_impact_module: addr(6),
         pricing_module: addr(7),
         margin_ratios_allowed: parse_address_list("V1_MARGIN_RATIOS_ALLOWED"),
+        fees_allowed: parse_address_list("V1_FEES_ALLOWED"),
     };
     tracing::info!("v1 deployment configured: {:?}", v1);
     Some(v1)
@@ -261,8 +262,11 @@ fn audit_environment() {
         "USDC_ADDRESS",
     ];
     // Comma-separated address lists; each entry must parse as an Address.
-    const ADDRESS_LIST_VARS_OPTIONAL: &[&str] =
-        &["LEGACY_PERP_FACTORY_ADDRESSES", "V1_MARGIN_RATIOS_ALLOWED"];
+    const ADDRESS_LIST_VARS_OPTIONAL: &[&str] = &[
+        "LEGACY_PERP_FACTORY_ADDRESSES",
+        "V1_MARGIN_RATIOS_ALLOWED",
+        "V1_FEES_ALLOWED",
+    ];
     const ADDRESS_VARS_OPTIONAL: &[&str] = &[
         // v1 deployment (perpcity-contracts v1.0.0, beacons f762da1); all or none, see
         // `load_v1_contracts`.
@@ -1157,6 +1161,7 @@ pub async fn create_rocket() -> Rocket<Build> {
         routes::beacon::create_weighted_sum_composite_beacon_endpoint,
         routes::perp::deploy_perp_for_beacon_endpoint,
         routes::perp::deploy_v1_perp_for_beacon_endpoint,
+        routes::perp::list_v1_modules_endpoint,
         routes::perp::deposit_liquidity_for_perp_endpoint,
         routes::wallet::fund_guest_wallet,
         routes::wallet::fund_bonus_wallet,

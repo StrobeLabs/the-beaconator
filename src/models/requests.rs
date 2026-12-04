@@ -453,7 +453,16 @@ pub struct DeployV1PerpForBeaconRequest {
     pub withdrawal_challenge_window: u64,
     /// Optional MarginRatios module (the leverage tier). Omit for the default
     /// `V1_MARGIN_RATIOS_MODULE_ADDRESS`. Any other value must be in
-    /// `V1_MARGIN_RATIOS_ALLOWED`.
+    /// `V1_MARGIN_RATIOS_ALLOWED`. Not together with `leverage`.
     #[serde(default)]
     pub margin_ratios_module: Option<String>,
+    /// Optional leverage tier by taker leverage ("10x", "5x", "3x", "2x"): picks the one
+    /// default-or-allowed MarginRatios module whose live taker init ratio gives it. See
+    /// `GET /v1_modules`. Not together with `margin_ratios_module`.
+    #[serde(default)]
+    pub leverage: Option<String>,
+    /// Optional Fees module (the fee tier). Omit for the default `V1_FEES_MODULE_ADDRESS`.
+    /// Any other value must be in `V1_FEES_ALLOWED`.
+    #[serde(default)]
+    pub fees_module: Option<String>,
 }

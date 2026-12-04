@@ -364,6 +364,10 @@ pub struct V1Contracts {
     /// tier. `margin_ratios_module` is always allowed. Anything else is refused, so a typo
     /// cannot create a market with the wrong leverage.
     pub margin_ratios_allowed: Vec<Address>,
+    /// Other Fees modules a v1 perp may name at creation (env `V1_FEES_ALLOWED`,
+    /// comma-separated), for markets with a different fee tier. `fees_module` is always
+    /// allowed.
+    pub fees_allowed: Vec<Address>,
 }
 
 #[derive(Clone)]
