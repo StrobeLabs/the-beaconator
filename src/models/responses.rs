@@ -258,4 +258,49 @@ pub struct DeployV1PerpForBeaconResponse {
     pub transaction_hash: String,
     /// The MarginRatios module the perp was created with.
     pub margin_ratios_module: String,
+    /// The Fees module the perp was created with.
+    pub fees_module: String,
+}
+
+/// A MarginRatios module a v1 perp may be created with. Ratios are scaled by 1e6.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct V1MarginRatiosTier {
+    pub module: String,
+    /// True for `V1_MARGIN_RATIOS_MODULE_ADDRESS`, used when a request names no tier.
+    pub default: bool,
+    /// Taker leverage from the live taker init ratio, e.g. "5x". Pass it as `leverage`.
+    pub leverage: Option<String>,
+    pub owner: Option<String>,
+    pub taker_init: Option<u32>,
+    pub taker_liq: Option<u32>,
+    pub taker_backstop: Option<u32>,
+    pub maker_init: Option<u32>,
+    pub maker_liq: Option<u32>,
+    pub maker_backstop: Option<u32>,
+    /// Set when the module could not be read; the other fields are then empty.
+    pub error: Option<String>,
+}
+
+/// A Fees module a v1 perp may be created with. Fees are scaled by 1e6 (2500 = 0.25%).
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct V1FeesTier {
+    pub module: String,
+    /// True for `V1_FEES_MODULE_ADDRESS`, used when a request names no fees module.
+    pub default: bool,
+    pub owner: Option<String>,
+    pub creator_fee: Option<u32>,
+    pub insurance_fee: Option<u32>,
+    pub liquidation_fee: Option<u32>,
+    pub lp_start_fee: Option<u32>,
+    pub lp_target_fee: Option<u32>,
+    /// True when the LP fee does not decay with liquidity (startFee == targetFee).
+    pub flat_lp_fee: Option<bool>,
+    pub error: Option<String>,
+}
+
+/// Response from `GET /v1_modules`: the module tiers `/deploy_v1_perp_for_beacon` accepts.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct V1ModulesResponse {
+    pub margin_ratios: Vec<V1MarginRatiosTier>,
+    pub fees: Vec<V1FeesTier>,
 }

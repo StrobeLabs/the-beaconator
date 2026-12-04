@@ -1,7 +1,7 @@
 use alloy::primitives::{Address, FixedBytes, keccak256};
 use alloy::sol_types::SolValue;
 use rocket::serde::json::Json;
-use rocket::{State, http::Status, post};
+use rocket::{State, get, http::Status, post};
 use rocket_okapi::openapi;
 use std::str::FromStr;
 use tracing;
@@ -11,8 +11,14 @@ use crate::models::{
     ApiResponse, AppState, DeployPerpForBeaconRequest, DeployPerpForBeaconResponse,
     DepositLiquidityForPerpRequest, DepositLiquidityForPerpResponse,
 };
-use crate::models::{DeployV1PerpForBeaconRequest, DeployV1PerpForBeaconResponse};
-use crate::services::perp::v1::{DeployV1PerpParams, deploy_v1_perp_for_beacon};
+use crate::models::{
+    DeployV1PerpForBeaconRequest, DeployV1PerpForBeaconResponse, V1FeesTier, V1MarginRatiosTier,
+    V1ModulesResponse,
+};
+use crate::services::perp::v1::{DeployV1PerpParams, deploy_v1_perp_for_beacon, derive_salt};
+use crate::services::perp::v1_modules::{
+    candidates, leverage_label, parse_leverage, read_fee_tier, read_margin_tier,
+};
 use crate::services::perp::{deploy_perp_for_beacon, deposit_liquidity_for_perp, perp_factory_of};
 
 /// Derive a deterministic 32-byte salt from the deploy request. Reusing this salt on retry
@@ -162,9 +168,10 @@ fn parse_u128(field: &str, raw: &str) -> Result<u128, Status> {
 /// Deploys a v1 perp (perpcity-contracts v1.0.0) for a v1 beacon.
 ///
 /// Calls `PerpFactory.createPerp(owner, governor, modules, emaWindow, latency, salt,
-/// withdrawalConfig)` on the v1 factory with the v1 modules from the `V1_*` env vars, or a
-/// requested MarginRatios module from `V1_MARGIN_RATIOS_ALLOWED` (the leverage tier). The
-/// factory reads the beacon with `latency`, so this route first checks that the beacon is
+/// withdrawalConfig)` on the v1 factory with the v1 modules from the `V1_*` env vars. A
+/// request may pick the leverage tier (`leverage`, e.g. "5x", or `margin_ratios_module`
+/// from `V1_MARGIN_RATIOS_ALLOWED`) and the fee tier (`fees_module` from `V1_FEES_ALLOWED`);
+/// `GET /v1_modules` lists both. The factory reads the beacon with `latency`, so this route first checks that the beacon is
 /// younger than `latency` minus 120 s. `/deploy_perp_for_beacon` stays the old-factory path.
 #[openapi(tag = "Perpetual")]
 #[post("/deploy_v1_perp_for_beacon", data = "<request>")]
@@ -190,6 +197,20 @@ pub async fn deploy_v1_perp_for_beacon_endpoint(
         .as_deref()
         .map(|m| parse_address("margin_ratios_module", m))
         .transpose()?;
+    let leverage = request
+        .leverage
+        .as_deref()
+        .map(parse_leverage)
+        .transpose()
+        .map_err(|e| {
+            tracing::error!("Invalid v1 perp request: {e}");
+            Status::BadRequest
+        })?;
+    let fees_module = request
+        .fees_module
+        .as_deref()
+        .map(|m| parse_address("fees_module", m))
+        .transpose()?;
     let salt = match request.salt.as_deref() {
         Some(s) => FixedBytes::<32>::from_str(s).map_err(|e| {
             tracing::error!("Invalid salt '{s}': {e} (expected 32-byte hex)");
@@ -213,13 +234,7 @@ pub async fn deploy_v1_perp_for_beacon_endpoint(
                 )
                     .abi_encode(),
             );
-            // A request without a module keeps the old salt, so its retries stay
-            // idempotent across this change. A module goes into the salt, so the same
-            // market with another leverage tier is a different salt.
-            match margin_ratios_module {
-                None => base,
-                Some(m) => keccak256((base, m).abi_encode()),
-            }
+            derive_salt(base, margin_ratios_module, leverage, fees_module)
         }
     };
     let params = DeployV1PerpParams {
@@ -233,6 +248,8 @@ pub async fn deploy_v1_perp_for_beacon_endpoint(
         withdrawal_refill_per_second,
         withdrawal_challenge_window: request.withdrawal_challenge_window,
         margin_ratios_module,
+        leverage,
+        fees_module,
     };
     if let Err(e) = crate::services::perp::v1::validate_params(&params) {
         tracing::error!("Invalid v1 perp request: {e}");
@@ -256,6 +273,7 @@ pub async fn deploy_v1_perp_for_beacon_endpoint(
                     salt: format!("{salt:#x}"),
                     transaction_hash: format!("{:#x}", perp.tx_hash),
                     margin_ratios_module: format!("{:#x}", perp.margin_ratios_module),
+                    fees_module: format!("{:#x}", perp.fees_module),
                 }),
                 message: "v1 perp deployed".to_string(),
             }))
@@ -269,6 +287,105 @@ pub async fn deploy_v1_perp_for_beacon_endpoint(
             }))
         }
     }
+}
+
+/// Lists the MarginRatios (leverage) and Fees tiers `/deploy_v1_perp_for_beacon` accepts:
+/// the default module and each allowlisted one, with its live on-chain values. A module
+/// that cannot be read is listed with `error` set.
+#[openapi(tag = "Perpetual")]
+#[get("/v1_modules")]
+pub async fn list_v1_modules_endpoint(
+    _token: ApiToken,
+    state: &State<AppState>,
+) -> Result<Json<ApiResponse<V1ModulesResponse>>, Status> {
+    let Some(v1) = state.contracts.v1.as_ref() else {
+        return Ok(Json(ApiResponse {
+            success: false,
+            data: None,
+            message: "v1 is not configured: set the V1_* address env vars".to_string(),
+        }));
+    };
+    let read = &*state.provider.read_provider;
+
+    let mut margin_ratios = Vec::new();
+    for module in candidates(v1.margin_ratios_module, &v1.margin_ratios_allowed) {
+        let default = module == v1.margin_ratios_module;
+        let tier = read_margin_tier(read, module).await;
+        margin_ratios.push(match tier {
+            Ok(t) => V1MarginRatiosTier {
+                module: format!("{module:#x}"),
+                default,
+                leverage: t.leverage_hundredths().map(leverage_label),
+                owner: Some(format!("{:#x}", t.owner)),
+                taker_init: Some(t.taker.0),
+                taker_liq: Some(t.taker.1),
+                taker_backstop: Some(t.taker.2),
+                maker_init: Some(t.maker.0),
+                maker_liq: Some(t.maker.1),
+                maker_backstop: Some(t.maker.2),
+                error: None,
+            },
+            Err(e) => {
+                tracing::warn!("{e}");
+                V1MarginRatiosTier {
+                    module: format!("{module:#x}"),
+                    default,
+                    leverage: None,
+                    owner: None,
+                    taker_init: None,
+                    taker_liq: None,
+                    taker_backstop: None,
+                    maker_init: None,
+                    maker_liq: None,
+                    maker_backstop: None,
+                    error: Some(e),
+                }
+            }
+        });
+    }
+
+    let mut fees = Vec::new();
+    for module in candidates(v1.fees_module, &v1.fees_allowed) {
+        let default = module == v1.fees_module;
+        fees.push(match read_fee_tier(read, module).await {
+            Ok(t) => V1FeesTier {
+                module: format!("{module:#x}"),
+                default,
+                owner: Some(format!("{:#x}", t.owner)),
+                creator_fee: Some(t.creator_fee),
+                insurance_fee: Some(t.insurance_fee),
+                liquidation_fee: Some(t.liquidation_fee),
+                lp_start_fee: Some(t.lp_start_fee),
+                lp_target_fee: Some(t.lp_target_fee),
+                flat_lp_fee: Some(t.lp_start_fee == t.lp_target_fee),
+                error: None,
+            },
+            Err(e) => {
+                tracing::warn!("{e}");
+                V1FeesTier {
+                    module: format!("{module:#x}"),
+                    default,
+                    owner: None,
+                    creator_fee: None,
+                    insurance_fee: None,
+                    liquidation_fee: None,
+                    lp_start_fee: None,
+                    lp_target_fee: None,
+                    flat_lp_fee: None,
+                    error: Some(e),
+                }
+            }
+        });
+    }
+
+    Ok(Json(ApiResponse {
+        success: true,
+        data: Some(V1ModulesResponse {
+            margin_ratios,
+            fees,
+        }),
+        message: "v1 module tiers".to_string(),
+    }))
 }
 
 /// Deposits liquidity (opens a maker position) on a per-market `Perp` contract.

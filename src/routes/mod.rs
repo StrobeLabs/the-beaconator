@@ -280,6 +280,18 @@ mod root_sol_interfaces {
     #[sol(rpc)]
     interface IMarginRatiosV1 {
         function takerMarginRatios() external view returns (uint24 init, uint24 liq, uint24 backstop);
+        function makerMarginRatios() external view returns (uint24 init, uint24 liq, uint24 backstop);
+        function owner() external view returns (address);
+    }
+
+    // Fees module at perpcity-contracts v1.0.0. Fees are scaled by 1e6 (2500 = 0.25%).
+    // A flat LP fee tier has startFee == targetFee.
+    #[sol(rpc)]
+    interface IFeesV1 {
+        function cFee() external view returns (uint24);
+        function insFee() external view returns (uint24);
+        function liqFee() external view returns (uint24);
+        function lpFeeConfig() external view returns (uint24 startFee, uint24 targetFee, uint128 liquidityDecay, uint24 volatilityScaler, uint24 maxFeeMultiplier);
         function owner() external view returns (address);
     }
 
@@ -347,8 +359,8 @@ mod root_sol_interfaces {
 }
 pub use root_sol_interfaces::{
     IBeacon, IBeaconRegistry, IBeaconV1, ICallerBound, ICompositeBeacon, IERC20, IEcdsaVerifier,
-    IEcdsaVerifierFactory, IEcdsaVerifierV1, IIdentityFactory, IMarginRatiosV1, IMulticall3, IPerp,
-    IPerpFactory, IPerpFactoryV1, IPerpGuardHookV1, IPerpV1, ITestnetUSDC,
+    IEcdsaVerifierFactory, IEcdsaVerifierV1, IFeesV1, IIdentityFactory, IMarginRatiosV1,
+    IMulticall3, IPerp, IPerpFactory, IPerpFactoryV1, IPerpGuardHookV1, IPerpV1, ITestnetUSDC,
     IWeightedSumCompositeFactory,
 };
 

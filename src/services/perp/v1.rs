@@ -6,8 +6,9 @@
 //! membership is `PerpGuardHook.perps(poolId) == perp`.
 
 use alloy::eips::BlockId;
-use alloy::primitives::{Address, B256, Uint};
+use alloy::primitives::{Address, B256, Uint, keccak256};
 use alloy::providers::Provider;
+use alloy::sol_types::SolValue;
 use std::time::Duration;
 use tokio::time::timeout;
 
@@ -16,6 +17,9 @@ use crate::models::AppState;
 use crate::routes::{IMarginRatiosV1, IPerpFactoryV1, IPerpGuardHookV1, IPerpV1};
 use crate::services::beacon::v1::{self as beacon_v1, VerifierKind};
 use crate::services::transaction::execution::send_with_nonce_retry;
+
+use super::v1_modules::{check_fees_module, read_fee_tier, resolve_margin_ratios_by_leverage};
+pub use super::v1_modules::{resolve_fees_module, resolve_margin_ratios_module};
 
 /// The beacon must still be fresh when createPerp executes, so leave this much time for
 /// signing and inclusion.
@@ -35,9 +39,16 @@ pub struct DeployV1PerpParams {
     pub withdrawal_capacity: u128,
     pub withdrawal_refill_per_second: u128,
     pub withdrawal_challenge_window: u64,
-    /// MarginRatios module for this market. `None` = the configured default. Set at
-    /// creation, so the market never trades on the wrong leverage, not even for one block.
+    /// MarginRatios module for this market. `None` = the configured default (or the module
+    /// `leverage` picks). Set at creation, so the market never trades on the wrong leverage,
+    /// not even for one block.
     pub margin_ratios_module: Option<Address>,
+    /// Requested taker leverage in hundredths (500 = 5x): picks the one allowed
+    /// MarginRatios module with that leverage. Never set together with
+    /// `margin_ratios_module`.
+    pub leverage: Option<u64>,
+    /// Fees module for this market (the fee tier). `None` = the configured default.
+    pub fees_module: Option<Address>,
 }
 
 pub struct DeployedV1Perp {
@@ -49,6 +60,7 @@ pub struct DeployedV1Perp {
     pub tick: i32,
     pub tx_hash: B256,
     pub margin_ratios_module: Address,
+    pub fees_module: Address,
 }
 
 /// Input checks that need no chain read.
@@ -74,7 +86,33 @@ pub fn validate_params(p: &DeployV1PerpParams) -> Result<(), String> {
     if p.owner == Address::ZERO || p.governor == Address::ZERO {
         return Err("owner and governor must be non-zero addresses".to_string());
     }
+    if p.leverage.is_some() && p.margin_ratios_module.is_some() {
+        return Err("set leverage or margin_ratios_module, not both".to_string());
+    }
     Ok(())
+}
+
+/// The salt a request without an explicit one gets. `base` covers the market fields. A
+/// request that names no module tier keeps `base`, so its retries stay idempotent across
+/// releases; each named tier goes into the salt, so the same market on another tier is a
+/// different salt.
+pub fn derive_salt(
+    base: B256,
+    margin_ratios_module: Option<Address>,
+    leverage: Option<u64>,
+    fees_module: Option<Address>,
+) -> B256 {
+    let mut salt = base;
+    if let Some(m) = margin_ratios_module {
+        salt = keccak256((salt, m).abi_encode());
+    }
+    if let Some(l) = leverage {
+        salt = keccak256((salt, keccak256("leverage"), l).abi_encode());
+    }
+    if let Some(f) = fees_module {
+        salt = keccak256((salt, keccak256("fees"), f).abi_encode());
+    }
+    salt
 }
 
 /// Smallest taker initial margin ratio (1e6 scale) a new v1 perp may get: 100000 = 10%, so
@@ -106,23 +144,6 @@ pub fn check_margin_ratios_module(
     Ok(())
 }
 
-/// The MarginRatios module a new perp gets: the default when none is asked for, else the
-/// asked module if it is the default or on the allowlist. Anything else is an error.
-pub fn resolve_margin_ratios_module(
-    default: Address,
-    allowed: &[Address],
-    requested: Option<Address>,
-) -> Result<Address, String> {
-    match requested {
-        None => Ok(default),
-        Some(m) if m == default || allowed.contains(&m) => Ok(m),
-        Some(m) => Err(format!(
-            "margin_ratios_module {m} is not the default ({default}) and not in \
-             V1_MARGIN_RATIOS_ALLOWED"
-        )),
-    }
-}
-
 /// createPerp reads the beacon with the perp latency. Refuse before any gas is spent when
 /// the beacon will not still be fresh at inclusion.
 pub fn check_fresh_for_create(age_secs: u64, latency: u32) -> Result<(), String> {
@@ -145,22 +166,31 @@ pub async fn deploy_v1_perp_for_beacon(
         .as_ref()
         .ok_or("v1 is not configured: set the V1_* address env vars")?;
     validate_params(&p)?;
-    let margin_ratios = resolve_margin_ratios_module(
-        v1.margin_ratios_module,
-        &v1.margin_ratios_allowed,
-        p.margin_ratios_module,
-    )?;
-    // The owner check applies to a requested (tier) module only. The default module is
-    // the deployment's own; checking it here could stop every v1 create on production if
-    // its owner is not SAFE_ADDRESS. The 10x stop applies to every module.
-    let production = crate::routes::wallet::is_production_chain(state.provider.chain_id);
-    let requested = p.margin_ratios_module.is_some();
-    let required_owner = match (&state.contracts.safe, production && requested) {
-        (_, false) => None,
-        (Some(safe), true) => Some(safe.address),
-        (None, true) => return Err("production needs SAFE_ADDRESS for the module check".into()),
+    let read = &*state.provider.read_provider;
+    let margin_ratios = match p.leverage {
+        Some(want) => resolve_margin_ratios_by_leverage(read, v1, want).await?,
+        None => resolve_margin_ratios_module(
+            v1.margin_ratios_module,
+            &v1.margin_ratios_allowed,
+            p.margin_ratios_module,
+        )?,
     };
-    let ratios_module = IMarginRatiosV1::new(margin_ratios, &*state.provider.read_provider);
+    let fees = resolve_fees_module(v1.fees_module, &v1.fees_allowed, p.fees_module)?;
+    // The owner checks apply to a requested (tier) module only. The default modules are
+    // the deployment's own; checking them here could stop every v1 create on production
+    // if their owner is not SAFE_ADDRESS. The 10x stop applies to every module.
+    let production = crate::routes::wallet::is_production_chain(state.provider.chain_id);
+    let safe_owner = |requested: bool| match (&state.contracts.safe, production && requested) {
+        (_, false) => Ok(None),
+        (Some(safe), true) => Ok(Some(safe.address)),
+        (None, true) => Err("production needs SAFE_ADDRESS for the module check".to_string()),
+    };
+    let required_owner = safe_owner(p.margin_ratios_module.is_some() || p.leverage.is_some())?;
+    if p.fees_module.is_some() {
+        let tier = read_fee_tier(read, fees).await?;
+        check_fees_module(fees, tier.owner, safe_owner(true)?)?;
+    }
+    let ratios_module = IMarginRatiosV1::new(margin_ratios, read);
     let taker = ratios_module
         .takerMarginRatios()
         .call()
@@ -203,7 +233,7 @@ pub async fn deploy_v1_perp_for_beacon(
 
     let modules = IPerpFactoryV1::Modules {
         beacon: p.beacon,
-        fees: v1.fees_module,
+        fees,
         funding: v1.funding_module,
         marginRatios: margin_ratios,
         priceImpact: v1.price_impact_module,
@@ -277,6 +307,7 @@ pub async fn deploy_v1_perp_for_beacon(
         tick: event.tick.as_i32(),
         tx_hash: receipt.transaction_hash,
         margin_ratios_module: margin_ratios,
+        fees_module: fees,
     })
 }
 

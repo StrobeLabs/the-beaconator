@@ -30,5 +30,8 @@ pub use responses::{
     CreateModularBeaconResponse, DeployPerpForBeaconResponse, DepositLiquidityForPerpResponse,
     EcdsaUpdateResponse,
 };
-pub use responses::{CreateV1IdentityBeaconResponse, DeployV1PerpForBeaconResponse};
+pub use responses::{
+    CreateV1IdentityBeaconResponse, DeployV1PerpForBeaconResponse, V1FeesTier, V1MarginRatiosTier,
+    V1ModulesResponse,
+};
 pub use wallet::{RedisKeys, WalletInfo, WalletManagerConfig, WalletStatus};

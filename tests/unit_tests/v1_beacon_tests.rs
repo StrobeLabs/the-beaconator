@@ -10,8 +10,12 @@ use the_beaconator::services::beacon::v1::{
 use the_beaconator::services::perp::ContractErrorDecoder;
 use the_beaconator::services::perp::v1::{
     CREATE_FRESHNESS_MARGIN_SECS, DeployV1PerpParams, MIN_TAKER_INIT_MARGIN, MIN_V1_LATENCY_SECS,
-    check_fresh_for_create, check_margin_ratios_module, resolve_margin_ratios_module,
-    validate_params,
+    check_fresh_for_create, check_margin_ratios_module, derive_salt, resolve_fees_module,
+    resolve_margin_ratios_module, validate_params,
+};
+use the_beaconator::services::perp::v1_modules::{
+    candidates, check_fees_module, leverage_hundredths, leverage_label, parse_leverage,
+    pick_by_leverage,
 };
 
 fn word(v: u64) -> [u8; 32] {
@@ -136,6 +140,8 @@ fn params() -> DeployV1PerpParams {
         withdrawal_refill_per_second: 0,
         withdrawal_challenge_window: 86_400,
         margin_ratios_module: None,
+        leverage: None,
+        fees_module: None,
     }
 }
 
@@ -158,6 +164,120 @@ fn unit_tests_v1_create_perp_params_are_checked() {
     let mut p = params();
     p.governor = Address::ZERO;
     assert!(validate_params(&p).is_err());
+
+    // A leverage and an explicit MarginRatios module may disagree: refuse both together.
+    let mut p = params();
+    p.leverage = Some(500);
+    p.margin_ratios_module = Some(Address::repeat_byte(5));
+    let err = validate_params(&p).unwrap_err();
+    assert!(err.contains("not both"), "{err}");
+}
+
+#[test]
+fn unit_tests_v1_leverage_is_read_from_the_taker_init_ratio() {
+    assert_eq!(leverage_hundredths(100_000), Some(1000));
+    assert_eq!(leverage_hundredths(200_000), Some(500));
+    assert_eq!(leverage_hundredths(333_333), Some(300));
+    assert_eq!(leverage_hundredths(333_334), Some(300));
+    assert_eq!(leverage_hundredths(500_000), Some(200));
+    assert_eq!(leverage_hundredths(150_000), Some(667));
+    assert_eq!(leverage_hundredths(0), None);
+
+    assert_eq!(leverage_label(1000), "10x");
+    assert_eq!(leverage_label(250), "2.5x");
+    assert_eq!(leverage_label(667), "6.67x");
+
+    assert_eq!(parse_leverage("5x"), Ok(500));
+    assert_eq!(parse_leverage(" 5X "), Ok(500));
+    assert_eq!(parse_leverage("5"), Ok(500));
+    assert_eq!(parse_leverage("2.5x"), Ok(250));
+    assert!(parse_leverage("five").is_err());
+    assert!(parse_leverage("0.5x").is_err());
+    assert!(parse_leverage("NaNx").is_err());
+}
+
+#[test]
+fn unit_tests_v1_leverage_picks_exactly_one_module() {
+    let ten = Address::repeat_byte(0x10);
+    let five = Address::repeat_byte(0x05);
+    let three = Address::repeat_byte(0x03);
+    let tiers = [(ten, 100_000), (five, 200_000), (three, 333_334)];
+
+    assert_eq!(pick_by_leverage(&tiers, 1000), Ok(ten));
+    assert_eq!(pick_by_leverage(&tiers, 500), Ok(five));
+    assert_eq!(pick_by_leverage(&tiers, 300), Ok(three));
+
+    let err = pick_by_leverage(&tiers, 200).unwrap_err();
+    assert!(
+        err.contains("no allowed MarginRatios module has 2x"),
+        "{err}"
+    );
+    assert!(err.contains("5x"), "{err}");
+
+    // Two modules with the same leverage: the caller must name one by address.
+    let dup = [(five, 200_000), (three, 200_000)];
+    let err = pick_by_leverage(&dup, 500).unwrap_err();
+    assert!(err.contains("margin_ratios_module"), "{err}");
+}
+
+#[test]
+fn unit_tests_v1_candidates_put_the_default_first_once() {
+    let default = Address::repeat_byte(0x10);
+    let five = Address::repeat_byte(0x05);
+    assert_eq!(candidates(default, &[]), vec![default]);
+    assert_eq!(
+        candidates(default, &[five, default, five]),
+        vec![default, five]
+    );
+}
+
+#[test]
+fn unit_tests_v1_fees_module_is_default_or_allowlisted() {
+    let default = Address::repeat_byte(0xf0);
+    let flat = Address::repeat_byte(0xf1);
+    let typo = Address::repeat_byte(0x66);
+
+    assert_eq!(resolve_fees_module(default, &[flat], None), Ok(default));
+    assert_eq!(resolve_fees_module(default, &[flat], Some(flat)), Ok(flat));
+    let err = resolve_fees_module(default, &[flat], Some(typo)).unwrap_err();
+    assert!(err.contains("V1_FEES_ALLOWED"), "{err}");
+    assert!(resolve_fees_module(default, &[], Some(flat)).is_err());
+
+    let safe = Address::repeat_byte(0x5a);
+    let other = Address::repeat_byte(0x99);
+    assert!(check_fees_module(flat, safe, Some(safe)).is_ok());
+    assert!(check_fees_module(flat, other, None).is_ok());
+    let err = check_fees_module(flat, other, Some(safe)).unwrap_err();
+    assert!(err.contains("not the Safe"), "{err}");
+}
+
+#[test]
+fn unit_tests_v1_salt_keeps_old_requests_and_separates_tiers() {
+    let base = B256::repeat_byte(0xaa);
+    let module = Address::repeat_byte(0x05);
+    let fees = Address::repeat_byte(0xf1);
+
+    // No tier named: the salt is the base, as before.
+    assert_eq!(derive_salt(base, None, None, None), base);
+    // A named MarginRatios module: the same salt as before this change.
+    assert_eq!(
+        derive_salt(base, Some(module), None, None),
+        alloy::primitives::keccak256(alloy::sol_types::SolValue::abi_encode(&(base, module)))
+    );
+
+    let salts = [
+        derive_salt(base, None, None, None),
+        derive_salt(base, Some(module), None, None),
+        derive_salt(base, None, Some(500), None),
+        derive_salt(base, None, Some(300), None),
+        derive_salt(base, None, None, Some(fees)),
+        derive_salt(base, None, Some(500), Some(fees)),
+    ];
+    for (i, a) in salts.iter().enumerate() {
+        for b in &salts[i + 1..] {
+            assert_ne!(a, b);
+        }
+    }
 }
 
 #[test]
