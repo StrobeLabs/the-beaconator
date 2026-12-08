@@ -221,15 +221,136 @@ where
         return Err(format!("{label}.bind transaction {tx_hash} reverted"));
     }
 
-    let bound = contract
-        .authorizedCaller()
-        .call()
-        .await
-        .map_err(|e| format!("{label}.authorizedCaller() read failed: {e}"))?;
-    if bound != beacon {
-        return Err(format!(
+    let read = || async {
+        contract
+            .authorizedCaller()
+            .call()
+            .await
+            .map_err(|e| format!("{label}.authorizedCaller() read failed: {e}"))
+    };
+    match poll_until_bound(read, beacon, BIND_READ_ATTEMPTS, BIND_READ_DELAY).await {
+        Ok(attempt) => {
+            if attempt > 1 {
+                tracing::info!(
+                    "{label} at {target} read as bound to {beacon} on attempt {attempt} \
+                     (RPC replica lag)"
+                );
+            }
+            Ok(tx_hash)
+        }
+        Err(BindRead::Mismatch(bound)) => Err(format!(
             "{label} at {target} is bound to {bound}, expected beacon {beacon} (tx {tx_hash})"
-        ));
+        )),
+        Err(BindRead::Rpc(e)) => Err(format!("{e} (tx {tx_hash})")),
     }
-    Ok(tx_hash)
+}
+
+/// Reads of `authorizedCaller()` after a confirmed bind. A load-balanced RPC can serve the
+/// read from a replica that has not executed the bind block yet and still returns the zero
+/// address (seen on Arbitrum One 2026-12-08: the bind confirmed, the read said unbound, and
+/// the create aborted before the warm-up and the registry proposal). Same budget as
+/// `verify_deployed`.
+const BIND_READ_ATTEMPTS: u32 = 12;
+const BIND_READ_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The last result of an `authorizedCaller()` poll that never saw the expected beacon.
+#[derive(Debug, PartialEq, Eq)]
+enum BindRead {
+    Mismatch(Address),
+    Rpc(String),
+}
+
+/// Calls `read` up to `attempts` times, `delay` apart, until it returns `expected`. Returns
+/// the attempt that matched, or the last mismatch or read error.
+async fn poll_until_bound<R, Fut>(
+    mut read: R,
+    expected: Address,
+    attempts: u32,
+    delay: std::time::Duration,
+) -> Result<u32, BindRead>
+where
+    R: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Address, String>>,
+{
+    let mut last = BindRead::Mismatch(Address::ZERO);
+    for attempt in 1..=attempts {
+        match read().await {
+            Ok(bound) if bound == expected => return Ok(attempt),
+            Ok(bound) => last = BindRead::Mismatch(bound),
+            Err(e) => last = BindRead::Rpc(e),
+        }
+        if attempt < attempts {
+            tokio::time::sleep(delay).await;
+        }
+    }
+    Err(last)
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    const BEACON: Address = Address::repeat_byte(0xbe);
+
+    /// Answers each read from `answers` in order, repeating the last one.
+    fn reader(
+        answers: Vec<Result<Address, String>>,
+    ) -> (
+        impl FnMut() -> std::future::Ready<Result<Address, String>>,
+        std::rc::Rc<Cell<u32>>,
+    ) {
+        let calls = std::rc::Rc::new(Cell::new(0u32));
+        let seen = calls.clone();
+        let read = move || {
+            let i = seen.get() as usize;
+            seen.set(seen.get() + 1);
+            std::future::ready(answers[i.min(answers.len() - 1)].clone())
+        };
+        (read, calls)
+    }
+
+    #[tokio::test]
+    async fn a_lagging_zero_read_then_the_beacon_is_bound() {
+        let (read, calls) = reader(vec![Ok(Address::ZERO), Ok(Address::ZERO), Ok(BEACON)]);
+        let got = poll_until_bound(read, BEACON, 12, Duration::ZERO).await;
+        assert_eq!(got, Ok(3));
+        assert_eq!(calls.get(), 3);
+    }
+
+    #[tokio::test]
+    async fn the_first_read_matching_needs_no_retry() {
+        let (read, calls) = reader(vec![Ok(BEACON)]);
+        assert_eq!(
+            poll_until_bound(read, BEACON, 12, Duration::ZERO).await,
+            Ok(1)
+        );
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_read_error_is_retried() {
+        let (read, _) = reader(vec![Err("timeout".into()), Ok(BEACON)]);
+        assert_eq!(
+            poll_until_bound(read, BEACON, 12, Duration::ZERO).await,
+            Ok(2)
+        );
+    }
+
+    #[tokio::test]
+    async fn another_binding_fails_after_the_budget() {
+        let other = Address::repeat_byte(0x11);
+        let (read, calls) = reader(vec![Ok(other)]);
+        let got = poll_until_bound(read, BEACON, 4, Duration::ZERO).await;
+        assert_eq!(got, Err(BindRead::Mismatch(other)));
+        assert_eq!(calls.get(), 4);
+    }
+
+    #[tokio::test]
+    async fn a_persistent_read_error_is_reported() {
+        let (read, _) = reader(vec![Err("rpc down".into())]);
+        let got = poll_until_bound(read, BEACON, 3, Duration::ZERO).await;
+        assert_eq!(got, Err(BindRead::Rpc("rpc down".into())));
+    }
 }
