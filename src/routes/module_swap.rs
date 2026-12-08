@@ -119,6 +119,8 @@ pub struct SwapModulesResponse {
     pub proposed: bool,
     /// The `execTransaction` hash (execute mode).
     pub tx_hash: Option<String>,
+    /// True only once a receipt confirmed the execution. With `tx_hash` set and this false,
+    /// the transaction was sent but its receipt could not be read: check the hash.
     pub executed: bool,
 }
 
@@ -174,6 +176,18 @@ pub fn execution_failed(status: bool, logs: &[Log], safe: Address) -> bool {
             log.address == safe
                 && log.topics().first() == Some(&SafeOwners::ExecutionFailure::SIGNATURE_HASH)
         })
+}
+
+/// What a broadcast `execTransaction` did: `Ok(true)` executed, `Ok(false)` sent but its
+/// receipt could not be read (the caller still gets the hash to check), `Err` it failed.
+pub fn execution_outcome(receipt: Option<(bool, &[Log])>, safe: Address) -> Result<bool, String> {
+    match receipt {
+        None => Ok(false),
+        Some((status, logs)) if execution_failed(status, logs, safe) => {
+            Err(format!("execTransaction failed (status {status})"))
+        }
+        Some(_) => Ok(true),
+    }
 }
 
 fn parse_address(field: &str, value: &str) -> Result<Address, Status> {
@@ -467,9 +481,9 @@ pub async fn swap_v1_modules(
     .map_err(|e| refuse(Status::Conflict, format!("{perp}: simulation failed: {e}")))?;
 
     if mode == "execute" {
-        let tx_hash = execute(state, safe.address, safe_call, hash).await?;
+        let (tx_hash, executed) = execute(state, safe.address, safe_call, hash).await?;
         response.tx_hash = Some(format!("{tx_hash:#x}"));
-        response.executed = true;
+        response.executed = executed;
     } else {
         let service = service()?;
         if !service
@@ -499,13 +513,14 @@ pub async fn swap_v1_modules(
     Ok(swap_response(response))
 }
 
-/// Sign the Safe transaction with the owner key and submit it from a pool wallet.
+/// Sign the Safe transaction with the owner key and submit it from a pool wallet. Returns the
+/// transaction hash and whether its receipt confirmed the execution.
 async fn execute(
     state: &AppState,
     safe: Address,
     call: SafeCall<'_>,
     hash: B256,
-) -> Result<B256, Status> {
+) -> Result<(B256, bool), Status> {
     let signature = state
         .wallets
         .signer
@@ -549,27 +564,28 @@ async fn execute(
     .map_err(|e| refuse(Status::BadGateway, e))?;
     let tx_hash = *pending.tx_hash();
     let receipt = match timeout(Duration::from_secs(60), pending.get_receipt()).await {
-        Ok(Ok(receipt)) => receipt,
-        _ => confirm_tx_on_chain(state, tx_hash, "execTransaction")
-            .await
-            .map_err(|e| refuse(Status::BadGateway, e))?,
+        Ok(Ok(receipt)) => Some(receipt),
+        _ => match confirm_tx_on_chain(state, tx_hash, "execTransaction").await {
+            Ok(receipt) => Some(receipt),
+            Err(e) => {
+                // Sent: return the hash so the caller can check it, never a bare failure.
+                tracing::warn!("execTransaction {tx_hash:#x} sent, receipt unknown: {e}");
+                None
+            }
+        },
     };
-    let logs: Vec<Log> = receipt
-        .inner
-        .logs()
-        .iter()
-        .map(|log| log.inner.clone())
-        .collect();
-    if execution_failed(receipt.status(), &logs, safe) {
-        return Err(refuse(
-            Status::BadGateway,
-            format!(
-                "execTransaction {tx_hash:#x} failed (status {})",
-                receipt.status()
-            ),
-        ));
-    }
-    Ok(tx_hash)
+    let logs: Option<Vec<Log>> = receipt.as_ref().map(|receipt| {
+        receipt
+            .inner
+            .logs()
+            .iter()
+            .map(|log| log.inner.clone())
+            .collect()
+    });
+    let status = receipt.as_ref().map(|receipt| receipt.status());
+    let executed = execution_outcome(status.zip(logs.as_deref()), safe)
+        .map_err(|e| refuse(Status::BadGateway, format!("{tx_hash:#x}: {e}")))?;
+    Ok((tx_hash, executed))
 }
 
 fn swap_response(response: SwapModulesResponse) -> Json<ApiResponse<SwapModulesResponse>> {
@@ -685,5 +701,20 @@ mod tests {
         assert!(execution_failed(false, &[], safe));
         assert!(execution_failed(true, &[failure(safe)], safe));
         assert!(!execution_failed(true, &[failure(other)], safe));
+    }
+
+    #[test]
+    fn unit_tests_module_swap_execution_outcome_keeps_unconfirmed_hash() {
+        let safe = Address::repeat_byte(0x5a);
+        let failure = Log::new_unchecked(
+            safe,
+            vec![SafeOwners::ExecutionFailure::SIGNATURE_HASH],
+            Bytes::from(vec![0_u8; 64]),
+        );
+        // Sent but not confirmed: report it, never as a failure.
+        assert_eq!(execution_outcome(None, safe), Ok(false));
+        assert_eq!(execution_outcome(Some((true, &[][..])), safe), Ok(true));
+        assert!(execution_outcome(Some((false, &[][..])), safe).is_err());
+        assert!(execution_outcome(Some((true, &[failure][..])), safe).is_err());
     }
 }
