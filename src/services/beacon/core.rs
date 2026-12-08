@@ -556,7 +556,7 @@ pub async fn register_beacon_with_registry(
 /// polls with progressive timeouts (mirroring the registration flow) before declaring the
 /// transaction missing — otherwise a slow-to-confirm tx would produce a spurious error and a
 /// client retry could duplicate it. `op` is a human-readable label used in error messages.
-async fn confirm_tx_on_chain(
+pub(crate) async fn confirm_tx_on_chain(
     state: &AppState,
     tx_hash: B256,
     op: &str,

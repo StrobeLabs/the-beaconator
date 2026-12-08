@@ -1,6 +1,7 @@
 pub mod beacon;
 pub mod beacon_type;
 pub mod info;
+pub mod module_swap;
 pub mod perp;
 pub mod recipe;
 pub mod retirement;

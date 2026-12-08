@@ -87,6 +87,14 @@ impl ApiEndpoints {
             },
             EndpointInfo {
                 method: "POST".to_string(),
+                path: "/v1_swap_modules".to_string(),
+                description: "Swap a v1 perp's Fees and/or MarginRatios module through its Safe"
+                    .to_string(),
+                requires_auth: true,
+                status: EndpointStatus::Working,
+            },
+            EndpointInfo {
+                method: "POST".to_string(),
                 path: "/deposit_liquidity_for_perp".to_string(),
                 description: "Deposit liquidity for a specific perpetual (min: 10 USDC due to wide tick range)".to_string(),
                 requires_auth: true,

@@ -1154,6 +1154,7 @@ pub async fn create_rocket() -> Rocket<Build> {
         routes::beacon::register_beacon,
         routes::beacon::unregister_beacon,
         routes::retirement::retire_perp,
+        routes::module_swap::swap_v1_modules,
         routes::beacon::update_beacon,
         routes::beacon::batch_update_beacon,
         routes::beacon::update_beacon_with_ecdsa_adapter,
