@@ -1,0 +1,720 @@
+//! Swaps a v1 perp's Fees and/or MarginRatios module through the Safe that governs it.
+//!
+//! The Safe runs the swap one of two ways, chosen from its live owner set. A 1-of-1 Safe
+//! owned by this service's `PRIVATE_KEY` signer is executed directly: the signer signs the
+//! Safe transaction hash and a pool wallet submits `execTransaction`. Any other Safe gets a
+//! proposal in the Safe Transaction Service, which its owners execute.
+use crate::{
+    guards::ApiToken,
+    models::{ApiResponse, AppState},
+    routes::retirement::{MULTI_SEND_CALL_ONLY, multi_send_data},
+    services::{
+        beacon::core::confirm_tx_on_chain,
+        perp::perp_factory_of,
+        safe::{SafeCall, SafeOperation, SafeTransactionService},
+        transaction::execution::send_with_nonce_retry,
+    },
+};
+use alloy::{
+    primitives::{Address, B256, Bytes, Log, U256},
+    providers::Provider,
+    rpc::types::state::StateOverridesBuilder,
+    signers::{Signature, Signer},
+    sol,
+    sol_types::{SolCall, SolEvent},
+};
+use rocket::{State, http::Status, post, serde::json::Json};
+use rocket_okapi::openapi;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
+use tokio::time::timeout;
+
+// execTransaction has ten parameters, so its generated call builder trips the lint.
+#[allow(clippy::too_many_arguments)]
+mod sol_interfaces {
+    alloy::sol! {
+        #[sol(rpc)]
+        interface SafeOwners {
+            function getThreshold() external view returns (uint256);
+            function getOwners() external view returns (address[] memory);
+            function nonce() external view returns (uint256);
+            function execTransaction(
+                address to,
+                uint256 value,
+                bytes calldata data,
+                uint8 operation,
+                uint256 safeTxGas,
+                uint256 baseGas,
+                uint256 gasPrice,
+                address gasToken,
+                address refundReceiver,
+                bytes memory signatures
+            ) external payable returns (bool success);
+            event ExecutionFailure(bytes32 txHash, uint256 payment);
+        }
+    }
+}
+pub use sol_interfaces::SafeOwners;
+
+sol! {
+    // Perp at perpcity-contracts v1.0.0. Both setters are onlyGovernor notAbdicated and take
+    // effect at once (each accrues and refreshes rates first).
+    #[sol(rpc)]
+    interface V1SwapPerp {
+        struct Modules {
+            address beacon;
+            address fees;
+            address funding;
+            address marginRatios;
+            address priceImpact;
+            address pricing;
+        }
+        function modules() external view returns (Modules memory);
+        function governor() external view returns (address);
+        function abdicated(bytes4 selector) external view returns (bool);
+        function setFeesModule(address newFees) external;
+        function setMarginRatiosModule(address newMarginRatios) external;
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SwapModulesRequest {
+    pub perp_address: String,
+    /// New Fees module: the v1 default or one in `V1_FEES_ALLOWED`.
+    pub fees_module: Option<String>,
+    /// New MarginRatios module: the v1 default or one in `V1_MARGIN_RATIOS_ALLOWED`.
+    pub margin_ratios_module: Option<String>,
+    /// Carry the swap out (execute or propose, by `mode`). Requires `nonce` and
+    /// `expected_hash` from a preview of the same swap.
+    #[serde(default)]
+    pub execute: bool,
+    pub nonce: Option<u64>,
+    pub expected_hash: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SwapModulesResponse {
+    pub chain_id: u64,
+    pub perp_address: String,
+    pub governor: String,
+    /// `execute` (1-of-1 Safe owned by this service's signer) or `propose`.
+    pub mode: String,
+    pub current_fees_module: String,
+    pub current_margin_ratios_module: String,
+    /// Set only for a module that changes.
+    pub new_fees_module: Option<String>,
+    pub new_margin_ratios_module: Option<String>,
+    /// Both setters run in one Safe transaction through MultiSendCallOnly.
+    pub batched: bool,
+    /// The Safe's on-chain nonce.
+    pub safe_nonce: u64,
+    /// The nonce of this swap's Safe transaction.
+    pub nonce: Option<u64>,
+    /// The Safe transaction hash; pass it back as `expected_hash`.
+    pub proposal_hash: Option<String>,
+    /// Safe queue link (propose mode).
+    pub safe_url: Option<String>,
+    pub proposed: bool,
+    /// The `execTransaction` hash (execute mode).
+    pub tx_hash: Option<String>,
+    /// True only once a receipt confirmed the execution. With `tx_hash` set and this false,
+    /// the transaction was sent but its receipt could not be read: check the hash.
+    pub executed: bool,
+}
+
+/// A module a perp may swap to: the v1 default or one on the allowlist.
+pub fn allowed(default: Address, allowlist: &[Address], module: Address) -> bool {
+    module == default || allowlist.contains(&module)
+}
+
+/// The setter calls for a swap, Fees first.
+pub fn swap_calls(
+    perp: Address,
+    fees: Option<Address>,
+    ratios: Option<Address>,
+) -> Vec<(Address, Vec<u8>)> {
+    let fees = fees.map(|m| {
+        (
+            perp,
+            V1SwapPerp::setFeesModuleCall { newFees: m }.abi_encode(),
+        )
+    });
+    let ratios = ratios.map(|m| {
+        (
+            perp,
+            V1SwapPerp::setMarginRatiosModuleCall { newMarginRatios: m }.abi_encode(),
+        )
+    });
+    fees.into_iter().chain(ratios).collect()
+}
+
+/// `execute` when the signer alone can authorise a Safe transaction, else `propose`.
+pub fn swap_mode(threshold: U256, owners: &[Address], signer: Address) -> &'static str {
+    if threshold == U256::from(1) && owners.contains(&signer) {
+        "execute"
+    } else {
+        "propose"
+    }
+}
+
+/// An owner's ECDSA signature as `execTransaction` expects it: r || s || v, v in {27, 28}.
+pub fn exec_signature(sig: &Signature) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(65);
+    bytes.extend_from_slice(&sig.r().to_be_bytes::<32>());
+    bytes.extend_from_slice(&sig.s().to_be_bytes::<32>());
+    bytes.push(if sig.v() { 28 } else { 27 });
+    bytes
+}
+
+/// A Safe execution failed if the transaction reverted or the Safe reported its inner
+/// call failed (`ExecutionFailure`, which leaves the receipt status at 1).
+pub fn execution_failed(status: bool, logs: &[Log], safe: Address) -> bool {
+    !status
+        || logs.iter().any(|log| {
+            log.address == safe
+                && log.topics().first() == Some(&SafeOwners::ExecutionFailure::SIGNATURE_HASH)
+        })
+}
+
+/// What a broadcast `execTransaction` did: `Ok(true)` executed, `Ok(false)` sent but its
+/// receipt could not be read (the caller still gets the hash to check), `Err` it failed.
+pub fn execution_outcome(receipt: Option<(bool, &[Log])>, safe: Address) -> Result<bool, String> {
+    match receipt {
+        None => Ok(false),
+        Some((status, logs)) if execution_failed(status, logs, safe) => {
+            Err(format!("execTransaction failed (status {status})"))
+        }
+        Some(_) => Ok(true),
+    }
+}
+
+fn parse_address(field: &str, value: &str) -> Result<Address, Status> {
+    value.parse().map_err(|_| {
+        tracing::warn!("v1_swap_modules: invalid {field} '{value}'");
+        Status::BadRequest
+    })
+}
+
+fn refuse(status: Status, reason: String) -> Status {
+    tracing::warn!("v1_swap_modules: {reason}");
+    status
+}
+
+/// Plan a v1 module swap, or carry out the previewed one.
+///
+/// Without `execute`, verifies the swap and returns the Safe transaction it needs (`nonce`,
+/// `proposal_hash`). With `execute`, `nonce` and `expected_hash` must match that plan; the
+/// swap is simulated as the Safe, then executed (`mode` `execute`) or proposed (`propose`).
+#[openapi(tag = "Perpetual")]
+#[post("/v1_swap_modules", data = "<request>")]
+pub async fn swap_v1_modules(
+    request: Json<SwapModulesRequest>,
+    _token: ApiToken,
+    state: &State<AppState>,
+) -> Result<Json<ApiResponse<SwapModulesResponse>>, Status> {
+    let perp = parse_address("perp_address", &request.perp_address)?;
+    let fees = request
+        .fees_module
+        .as_deref()
+        .map(|m| parse_address("fees_module", m))
+        .transpose()?;
+    let ratios = request
+        .margin_ratios_module
+        .as_deref()
+        .map(|m| parse_address("margin_ratios_module", m))
+        .transpose()?;
+    if perp.is_zero() || (fees.is_none() && ratios.is_none()) {
+        return Err(refuse(
+            Status::BadRequest,
+            format!("{perp}: no module to swap"),
+        ));
+    }
+    let v1 = state
+        .contracts
+        .v1
+        .as_ref()
+        .ok_or_else(|| refuse(Status::ServiceUnavailable, "v1 is not configured".into()))?;
+    let safe = state
+        .contracts
+        .safe
+        .as_ref()
+        .ok_or_else(|| refuse(Status::ServiceUnavailable, "no Safe configured".into()))?;
+    let prefix = match state.provider.chain_id {
+        42161 => "arb1",
+        421614 => "arb-sep",
+        _ => return Err(Status::ServiceUnavailable),
+    };
+    let provider = &state.provider.read_provider;
+    let block = provider
+        .get_block_by_number(alloy::eips::BlockNumberOrTag::Latest)
+        .await
+        .map_err(|_| Status::BadGateway)?
+        .ok_or(Status::BadGateway)?;
+    let block_id = alloy::eips::BlockId::from(block.header.number);
+
+    match perp_factory_of(&state.contracts, provider, perp, Some(block_id))
+        .await
+        .map_err(|_| Status::BadGateway)?
+    {
+        Some(factory) if state.contracts.is_v1_factory(factory) => {}
+        _ => {
+            return Err(refuse(
+                Status::UnprocessableEntity,
+                format!("{perp} is not a v1 perp"),
+            ));
+        }
+    }
+    if let Some(m) = fees
+        && !allowed(v1.fees_module, &v1.fees_allowed, m)
+    {
+        return Err(refuse(
+            Status::UnprocessableEntity,
+            format!("fees_module {m} is not the default and not in V1_FEES_ALLOWED"),
+        ));
+    }
+    if let Some(m) = ratios
+        && !allowed(v1.margin_ratios_module, &v1.margin_ratios_allowed, m)
+    {
+        return Err(refuse(
+            Status::UnprocessableEntity,
+            format!(
+                "margin_ratios_module {m} is not the default and not in V1_MARGIN_RATIOS_ALLOWED"
+            ),
+        ));
+    }
+
+    let contract = V1SwapPerp::new(perp, provider);
+    let installed = contract
+        .modules()
+        .call()
+        .block(block_id)
+        .await
+        .map_err(|_| Status::BadGateway)?;
+    let new_fees = fees.filter(|m| *m != installed.fees);
+    let new_ratios = ratios.filter(|m| *m != installed.marginRatios);
+    if new_fees.is_none() && new_ratios.is_none() {
+        return Err(refuse(
+            Status::BadRequest,
+            format!("{perp}: the requested modules are already installed"),
+        ));
+    }
+    let governor = contract
+        .governor()
+        .call()
+        .block(block_id)
+        .await
+        .map_err(|_| Status::BadGateway)?;
+    if governor != safe.address {
+        return Err(refuse(
+            Status::Conflict,
+            format!(
+                "{perp} governor {governor} is not the Safe {}",
+                safe.address
+            ),
+        ));
+    }
+    let setters = [
+        (new_fees, V1SwapPerp::setFeesModuleCall::SELECTOR),
+        (new_ratios, V1SwapPerp::setMarginRatiosModuleCall::SELECTOR),
+    ];
+    for (_, selector) in setters.iter().filter(|(m, _)| m.is_some()) {
+        if contract
+            .abdicated((*selector).into())
+            .call()
+            .block(block_id)
+            .await
+            .map_err(|_| Status::BadGateway)?
+        {
+            return Err(refuse(
+                Status::Conflict,
+                format!("{perp} abdicated setter 0x{}", hex::encode(selector)),
+            ));
+        }
+    }
+
+    let calls = swap_calls(perp, new_fees, new_ratios);
+    let batched = calls.len() > 1;
+    let multi_send = if batched {
+        let code = provider
+            .get_code_at(MULTI_SEND_CALL_ONLY)
+            .block_id(block_id)
+            .await
+            .map_err(|_| Status::BadGateway)?;
+        if code.is_empty() {
+            return Err(refuse(
+                Status::Conflict,
+                format!("no MultiSendCallOnly code at {MULTI_SEND_CALL_ONLY}"),
+            ));
+        }
+        code
+    } else {
+        Bytes::new()
+    };
+    let (target, data, operation) = match calls.as_slice() {
+        [(to, data)] => (*to, data.clone(), SafeOperation::Call),
+        _ => (
+            MULTI_SEND_CALL_ONLY,
+            multi_send_data(&calls),
+            SafeOperation::DelegateCall,
+        ),
+    };
+    let safe_call = SafeCall {
+        to: target,
+        data: &data,
+        operation,
+    };
+
+    let owner = SafeOwners::new(safe.address, provider);
+    let threshold = owner
+        .getThreshold()
+        .call()
+        .block(block_id)
+        .await
+        .map_err(|_| Status::BadGateway)?;
+    let owners = owner
+        .getOwners()
+        .call()
+        .block(block_id)
+        .await
+        .map_err(|_| Status::BadGateway)?;
+    let safe_nonce: u64 = owner
+        .nonce()
+        .call()
+        .block(block_id)
+        .await
+        .map_err(|_| Status::BadGateway)?
+        .try_into()
+        .map_err(|_| Status::Conflict)?;
+    let mode = swap_mode(threshold, &owners, state.wallets.signer.address());
+    let service = || {
+        safe.tx_service_url
+            .as_deref()
+            .map(|url| SafeTransactionService::new(url, safe.api_key.as_deref()))
+            .ok_or_else(|| {
+                refuse(
+                    Status::ServiceUnavailable,
+                    "SAFE_TX_SERVICE_URL is not configured".into(),
+                )
+            })
+    };
+    // An executed swap takes the Safe's next nonce; a proposal queues behind pending ones.
+    let nonce = match (mode, request.nonce) {
+        ("execute", _) => safe_nonce,
+        (_, Some(n)) => n,
+        _ => service()?
+            .get_nonce(safe.address)
+            .await
+            .map_err(|_| Status::BadGateway)?,
+    };
+    if nonce < safe_nonce {
+        return Err(refuse(
+            Status::Conflict,
+            format!("nonce {nonce} is below the Safe nonce {safe_nonce}"),
+        ));
+    }
+    let hash = SafeTransactionService::encode_safe_tx_hash(
+        safe.address,
+        state.provider.chain_id,
+        safe_call,
+        nonce,
+    );
+    let mut response = SwapModulesResponse {
+        chain_id: state.provider.chain_id,
+        perp_address: perp.to_string(),
+        governor: governor.to_string(),
+        mode: mode.into(),
+        current_fees_module: installed.fees.to_string(),
+        current_margin_ratios_module: installed.marginRatios.to_string(),
+        new_fees_module: new_fees.map(|m| m.to_string()),
+        new_margin_ratios_module: new_ratios.map(|m| m.to_string()),
+        batched,
+        safe_nonce,
+        nonce: Some(nonce),
+        proposal_hash: Some(format!("{hash:#x}")),
+        safe_url: (mode == "propose").then(|| {
+            format!(
+                "https://app.safe.global/transactions/queue?safe={prefix}:{}",
+                safe.address
+            )
+        }),
+        proposed: false,
+        tx_hash: None,
+        executed: false,
+    };
+    if !request.execute {
+        return Ok(swap_response(response));
+    }
+    // Never carry out a transaction other than the one previewed.
+    if request.nonce != Some(nonce)
+        || request
+            .expected_hash
+            .as_ref()
+            .and_then(|s| s.parse::<B256>().ok())
+            != Some(hash)
+    {
+        return Err(refuse(
+            Status::Conflict,
+            format!("{perp}: the previewed swap no longer matches (nonce {nonce}, hash {hash:#x})"),
+        ));
+    }
+    // Strict simulation as the Safe. A batch runs MultiSend's code in the Safe's context, so
+    // every setter sees the Safe as sender.
+    let simulation =
+        alloy::rpc::types::TransactionRequest::default().input(Bytes::from(data.clone()).into());
+    match operation {
+        SafeOperation::Call => provider
+            .estimate_gas(simulation.from(safe.address).to(target))
+            .await
+            .map(|_| ()),
+        SafeOperation::DelegateCall => provider
+            .call(simulation.to(safe.address))
+            .overrides(
+                StateOverridesBuilder::default()
+                    .with_code(safe.address, multi_send)
+                    .build(),
+            )
+            .await
+            .map(|_| ()),
+    }
+    .map_err(|e| refuse(Status::Conflict, format!("{perp}: simulation failed: {e}")))?;
+
+    if mode == "execute" {
+        let (tx_hash, executed) = execute(state, safe.address, safe_call, hash).await?;
+        response.tx_hash = Some(format!("{tx_hash:#x}"));
+        response.executed = executed;
+    } else {
+        let service = service()?;
+        if !service
+            .proposal_exists(hash)
+            .await
+            .map_err(|_| Status::BadGateway)?
+        {
+            service
+                .propose_transaction(
+                    safe.address,
+                    state.provider.chain_id,
+                    safe_call,
+                    nonce,
+                    &state.wallets.signer,
+                )
+                .await
+                .map_err(|e| refuse(Status::BadGateway, format!("{perp}: proposal failed: {e}")))?;
+        }
+        response.proposed = true;
+    }
+    tracing::info!(
+        "v1_swap_modules: perp {perp} mode {mode} fees {:?} margin_ratios {:?} safe_tx {hash:#x} nonce {nonce} tx {:?}",
+        response.new_fees_module,
+        response.new_margin_ratios_module,
+        response.tx_hash
+    );
+    Ok(swap_response(response))
+}
+
+/// Sign the Safe transaction with the owner key and submit it from a pool wallet. Returns the
+/// transaction hash and whether its receipt confirmed the execution.
+async fn execute(
+    state: &AppState,
+    safe: Address,
+    call: SafeCall<'_>,
+    hash: B256,
+) -> Result<(B256, bool), Status> {
+    let signature = state
+        .wallets
+        .signer
+        .sign_hash(&hash)
+        .await
+        .map_err(|e| refuse(Status::InternalServerError, format!("signing failed: {e}")))?;
+    let signatures = Bytes::from(exec_signature(&signature));
+    let wallet = state
+        .wallets
+        .manager
+        .acquire_any_wallet()
+        .await
+        .map_err(|e| refuse(Status::ServiceUnavailable, format!("no pool wallet: {e}")))?;
+    let provider = wallet
+        .build_provider(&state.provider.rpc_url)
+        .map_err(|e| refuse(Status::InternalServerError, e))?;
+    let contract = SafeOwners::new(safe, &provider);
+    let data = Bytes::copy_from_slice(call.data);
+    let pending = send_with_nonce_retry("execTransaction", || {
+        let wallet = &wallet;
+        let tx = contract.execTransaction(
+            call.to,
+            U256::ZERO,
+            data.clone(),
+            call.operation as u8,
+            U256::ZERO,
+            U256::ZERO,
+            U256::ZERO,
+            Address::ZERO,
+            Address::ZERO,
+            signatures.clone(),
+        );
+        Box::pin(async move {
+            wallet.ensure_lock_held()?;
+            tx.send()
+                .await
+                .map_err(|e| format!("Failed to send execTransaction: {e}"))
+        })
+    })
+    .await
+    .map_err(|e| refuse(Status::BadGateway, e))?;
+    let tx_hash = *pending.tx_hash();
+    let receipt = match timeout(Duration::from_secs(60), pending.get_receipt()).await {
+        Ok(Ok(receipt)) => Some(receipt),
+        _ => match confirm_tx_on_chain(state, tx_hash, "execTransaction").await {
+            Ok(receipt) => Some(receipt),
+            Err(e) => {
+                // Sent: return the hash so the caller can check it, never a bare failure.
+                tracing::warn!("execTransaction {tx_hash:#x} sent, receipt unknown: {e}");
+                None
+            }
+        },
+    };
+    let logs: Option<Vec<Log>> = receipt.as_ref().map(|receipt| {
+        receipt
+            .inner
+            .logs()
+            .iter()
+            .map(|log| log.inner.clone())
+            .collect()
+    });
+    let status = receipt.as_ref().map(|receipt| receipt.status());
+    let executed = execution_outcome(status.zip(logs.as_deref()), safe)
+        .map_err(|e| refuse(Status::BadGateway, format!("{tx_hash:#x}: {e}")))?;
+    Ok((tx_hash, executed))
+}
+
+fn swap_response(response: SwapModulesResponse) -> Json<ApiResponse<SwapModulesResponse>> {
+    Json(ApiResponse {
+        success: true,
+        message: if response.executed {
+            "Modules swapped"
+        } else if response.proposed {
+            "Safe proposal submitted; execution remains pending"
+        } else {
+            "Module swap verified"
+        }
+        .into(),
+        data: Some(response),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy::sol_types::SolCall;
+
+    #[test]
+    fn unit_tests_module_swap_allowed_accepts_default_and_allowlist_only() {
+        let default = Address::repeat_byte(0x01);
+        let listed = Address::repeat_byte(0x02);
+        let other = Address::repeat_byte(0x03);
+        assert!(allowed(default, &[listed], default));
+        assert!(allowed(default, &[listed], listed));
+        assert!(!allowed(default, &[listed], other));
+        assert!(!allowed(default, &[], other));
+    }
+
+    #[test]
+    fn unit_tests_module_swap_swap_calls_orders_fees_then_ratios() {
+        let perp = Address::repeat_byte(0x11);
+        let fees = Address::repeat_byte(0x22);
+        let ratios = Address::repeat_byte(0x33);
+        let calls = swap_calls(perp, Some(fees), Some(ratios));
+        assert_eq!(calls.len(), 2);
+        assert!(calls.iter().all(|(to, _)| *to == perp));
+        assert_eq!(
+            calls[0].1,
+            V1SwapPerp::setFeesModuleCall { newFees: fees }.abi_encode()
+        );
+        assert_eq!(
+            calls[1].1,
+            V1SwapPerp::setMarginRatiosModuleCall {
+                newMarginRatios: ratios
+            }
+            .abi_encode()
+        );
+    }
+
+    #[test]
+    fn unit_tests_module_swap_swap_calls_single_module() {
+        let perp = Address::repeat_byte(0x11);
+        let ratios = Address::repeat_byte(0x33);
+        let calls = swap_calls(perp, None, Some(ratios));
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, perp);
+        assert!(
+            calls[0]
+                .1
+                .starts_with(&V1SwapPerp::setMarginRatiosModuleCall::SELECTOR)
+        );
+        assert!(swap_calls(perp, None, None).is_empty());
+    }
+
+    #[test]
+    fn unit_tests_module_swap_swap_mode_executes_only_for_one_of_one_owner() {
+        let signer = Address::repeat_byte(0xaa);
+        let other = Address::repeat_byte(0xbb);
+        assert_eq!(swap_mode(U256::from(1), &[signer], signer), "execute");
+        assert_eq!(
+            swap_mode(U256::from(2), &[signer, other], signer),
+            "propose"
+        );
+        assert_eq!(swap_mode(U256::from(1), &[other], signer), "propose");
+        assert_eq!(
+            swap_mode(U256::from(1), &[signer, other], signer),
+            "execute"
+        );
+    }
+
+    #[test]
+    fn unit_tests_module_swap_exec_signature_is_r_s_v() {
+        let r = U256::from(7);
+        let s = U256::from(9);
+        for (parity, v) in [(false, 27_u8), (true, 28_u8)] {
+            let bytes = exec_signature(&Signature::new(r, s, parity));
+            assert_eq!(bytes.len(), 65);
+            assert_eq!(&bytes[..32], &r.to_be_bytes::<32>());
+            assert_eq!(&bytes[32..64], &s.to_be_bytes::<32>());
+            assert_eq!(bytes[64], v);
+        }
+    }
+
+    /// A reverted transaction or the Safe's ExecutionFailure event is a failure; the same
+    /// event from another contract is not.
+    #[test]
+    fn unit_tests_module_swap_execution_failed_detects_inner_failure() {
+        let safe = Address::repeat_byte(0x5a);
+        let other = Address::repeat_byte(0x0b);
+        let failure = |address| {
+            Log::new_unchecked(
+                address,
+                vec![SafeOwners::ExecutionFailure::SIGNATURE_HASH],
+                Bytes::from(vec![0_u8; 64]),
+            )
+        };
+        assert!(!execution_failed(true, &[], safe));
+        assert!(execution_failed(false, &[], safe));
+        assert!(execution_failed(true, &[failure(safe)], safe));
+        assert!(!execution_failed(true, &[failure(other)], safe));
+    }
+
+    #[test]
+    fn unit_tests_module_swap_execution_outcome_keeps_unconfirmed_hash() {
+        let safe = Address::repeat_byte(0x5a);
+        let failure = Log::new_unchecked(
+            safe,
+            vec![SafeOwners::ExecutionFailure::SIGNATURE_HASH],
+            Bytes::from(vec![0_u8; 64]),
+        );
+        // Sent but not confirmed: report it, never as a failure.
+        assert_eq!(execution_outcome(None, safe), Ok(false));
+        assert_eq!(execution_outcome(Some((true, &[][..])), safe), Ok(true));
+        assert!(execution_outcome(Some((false, &[][..])), safe).is_err());
+        assert!(execution_outcome(Some((true, &[failure][..])), safe).is_err());
+    }
+}
