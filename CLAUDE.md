@@ -189,7 +189,7 @@ path selects the kind per beacon from the `index()` reply length (32 bytes = old
   `fees_module`. Omitted = the `V1_*_MODULE_ADDRESS` defaults (10x). On Arbitrum One a
   requested module must be owned by SAFE_ADDRESS.
 - `GET /v1_modules`: the default and allowlisted MarginRatios and Fees modules with their
-  live values (leverage label, ratios, fees, owner).
+  live values (leverage label, ratios, fees and LP fee config, owner).
 - `perp_factory_of` also checks the v1 factory (`PerpGuardHook.perps(poolId) == perp`) and
   does not stop at a failed factory read.
 
