@@ -293,7 +293,13 @@ pub struct V1FeesTier {
     pub liquidation_fee: Option<u32>,
     pub lp_start_fee: Option<u32>,
     pub lp_target_fee: Option<u32>,
-    /// True when the LP fee does not decay with liquidity (startFee == targetFee).
+    /// Volatility add-on scaler; 0 = no add-on.
+    pub lp_volatility_scaler: Option<u32>,
+    /// Cap on the LP fee with the volatility add-on, as a multiple of the base fee
+    /// (1e6 = 1x = no add-on; 2000000 = up to 2x).
+    pub lp_max_fee_multiplier: Option<u32>,
+    /// True when the LP fee does not decay with liquidity (startFee == targetFee). The
+    /// volatility add-on can still raise it up to `lp_max_fee_multiplier`.
     pub flat_lp_fee: Option<bool>,
     pub error: Option<String>,
 }
