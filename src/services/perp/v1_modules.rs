@@ -176,6 +176,8 @@ pub struct FeeTier {
     pub liquidation_fee: u32,
     pub lp_start_fee: u32,
     pub lp_target_fee: u32,
+    pub lp_volatility_scaler: u32,
+    pub lp_max_fee_multiplier: u32,
 }
 
 pub async fn read_margin_tier<P: Provider>(
@@ -223,6 +225,8 @@ pub async fn read_fee_tier<P: Provider>(provider: &P, module: Address) -> Result
         liquidation_fee: liquidation_fee.to::<u32>(),
         lp_start_fee: lp.startFee.to::<u32>(),
         lp_target_fee: lp.targetFee.to::<u32>(),
+        lp_volatility_scaler: lp.volatilityScaler.to::<u32>(),
+        lp_max_fee_multiplier: lp.maxFeeMultiplier.to::<u32>(),
     })
 }
 

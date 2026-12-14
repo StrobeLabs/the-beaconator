@@ -357,6 +357,8 @@ pub async fn list_v1_modules_endpoint(
                 liquidation_fee: Some(t.liquidation_fee),
                 lp_start_fee: Some(t.lp_start_fee),
                 lp_target_fee: Some(t.lp_target_fee),
+                lp_volatility_scaler: Some(t.lp_volatility_scaler),
+                lp_max_fee_multiplier: Some(t.lp_max_fee_multiplier),
                 flat_lp_fee: Some(t.lp_start_fee == t.lp_target_fee),
                 error: None,
             },
@@ -371,6 +373,8 @@ pub async fn list_v1_modules_endpoint(
                     liquidation_fee: None,
                     lp_start_fee: None,
                     lp_target_fee: None,
+                    lp_volatility_scaler: None,
+                    lp_max_fee_multiplier: None,
                     flat_lp_fee: None,
                     error: Some(e),
                 }
