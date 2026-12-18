@@ -341,14 +341,11 @@ pub async fn register_beacon_with_registry(
         }
 
         let safe_service = SafeTransactionService::new(safe_url, safe.api_key.as_deref());
-        let nonce = safe_service.get_nonce(safe.address).await?;
-
-        let safe_tx_hash = safe_service
-            .propose_transaction(
+        let (nonce, safe_tx_hash) = safe_service
+            .propose_next(
                 safe.address,
                 state.provider.chain_id,
                 SafeCall::call(registry_address, &calldata),
-                nonce,
                 &state.wallets.signer,
             )
             .await?;
@@ -664,14 +661,11 @@ pub async fn unregister_beacon_with_registry(
         }
 
         let safe_service = SafeTransactionService::new(safe_url, safe.api_key.as_deref());
-        let nonce = safe_service.get_nonce(safe.address).await?;
-
-        let safe_tx_hash = safe_service
-            .propose_transaction(
+        let (nonce, safe_tx_hash) = safe_service
+            .propose_next(
                 safe.address,
                 state.provider.chain_id,
                 SafeCall::call(registry_address, &calldata),
-                nonce,
                 &state.wallets.signer,
             )
             .await?;
