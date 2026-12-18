@@ -7,6 +7,7 @@ pub mod info_tests;
 // pub mod perp_operations_tests; // Temporarily disabled during PerpManager refactor
 // pub mod perp_route_tests; // Temporarily disabled during PerpManager refactor
 pub mod register_beacon_route_tests;
+pub mod safe_nonce_tests;
 pub mod services_beacon_core_tests;
 pub mod services_beacon_verifiable_tests;
 pub mod services_perp_validation_tests;

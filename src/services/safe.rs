@@ -6,6 +6,25 @@ use std::time::Duration;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// One lock per Safe, held while a proposal is posted, and from the nonce read
+/// to the post for [`SafeTransactionService::propose_next`]. The service picks
+/// a nonce from the pending list with no lock of its own, so two proposals in
+/// flight at once would take the same one. The beaconator runs as one process,
+/// so a process-wide lock orders every proposal it makes.
+static PROPOSAL_LOCKS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<Address, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+async fn proposal_lock(safe_address: Address) -> tokio::sync::OwnedMutexGuard<()> {
+    let lock = {
+        let mut locks = PROPOSAL_LOCKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::sync::Arc::clone(locks.entry(safe_address).or_default())
+    };
+    lock.lock_owned().await
+}
+
 /// Deserialize a u64 that may arrive as either a JSON number or a string.
 fn deserialize_u64_or_string<'de, D>(deserializer: D) -> Result<u64, D::Error>
 where
@@ -298,6 +317,19 @@ impl SafeTransactionService {
         nonce: u64,
         signer: &PrivateKeySigner,
     ) -> Result<B256, String> {
+        let _turn = proposal_lock(safe_address).await;
+        self.post_proposal(safe_address, chain_id, call, nonce, signer)
+            .await
+    }
+
+    async fn post_proposal(
+        &self,
+        safe_address: Address,
+        chain_id: u64,
+        call: SafeCall<'_>,
+        nonce: u64,
+        signer: &PrivateKeySigner,
+    ) -> Result<B256, String> {
         let safe_tx_hash = Self::encode_safe_tx_hash(safe_address, chain_id, call, nonce);
 
         // Sign the hash
@@ -353,6 +385,22 @@ impl SafeTransactionService {
         }
 
         Ok(safe_tx_hash)
+    }
+
+    /// Propose `call` at the Safe's next nonce; the nonce and the proposal hash.
+    pub async fn propose_next(
+        &self,
+        safe_address: Address,
+        chain_id: u64,
+        call: SafeCall<'_>,
+        signer: &PrivateKeySigner,
+    ) -> Result<(u64, B256), String> {
+        let _turn = proposal_lock(safe_address).await;
+        let nonce = self.get_nonce(safe_address).await?;
+        let hash = self
+            .post_proposal(safe_address, chain_id, call, nonce, signer)
+            .await?;
+        Ok((nonce, hash))
     }
 
     /// Returns the default Safe Transaction Service URL for a given chain ID.
