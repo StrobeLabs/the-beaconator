@@ -49,7 +49,7 @@ async fn retire_executes_the_whole_batch_on_a_single_owner_safe() {
         .wallet(EthereumWallet::from(anvil.deployer_signer()))
         .connect_http(anvil.rpc_url().parse().unwrap());
     let mut app = create_simple_test_app_state().await;
-    let chain_id = 421614_u64;
+    let chain_id = 42161_u64;
     let perp = deploy(&provider, "RetirementHarness", vec![]).await;
     let safe = deploy(
         &provider,
@@ -65,7 +65,10 @@ async fn retire_executes_the_whole_batch_on_a_single_owner_safe() {
         )
         .await
         .unwrap();
-    let zero = Address::repeat_byte(0x77);
+    // The built-in zero funding module for this chain ID.
+    let zero: Address = "0x8e562a533a92B47F9cF14300e42d6822a81aD4e1"
+        .parse()
+        .unwrap();
     provider
         .anvil_set_code(
             zero,
@@ -73,8 +76,6 @@ async fn retire_executes_the_whole_batch_on_a_single_owner_safe() {
         )
         .await
         .unwrap();
-    // SAFETY: this is the only test its filter selects, so no other thread reads the environment.
-    unsafe { std::env::set_var("RETIREMENT_ZERO_FUNDING_MODULE", zero.to_string()) };
     app.provider.read_provider = std::sync::Arc::new(
         the_beaconator::services::rpc::RpcConfig::build_read_only_provider(anvil.rpc_url())
             .unwrap(),

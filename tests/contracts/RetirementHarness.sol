@@ -20,11 +20,16 @@ contract RetirementHarness {
         rate = newRate;
         pending = deadline;
     }
-    function setSafe(uint256 threshold, address safeOwner) external {
+    bool public ownersFail;
+    function setSafe(uint256 threshold, address[] calldata owners) external {
         getThreshold = threshold;
-        safeOwners = [safeOwner];
+        safeOwners = owners;
     }
-    function getOwners() external view returns (address[] memory) { return safeOwners; }
+    function setOwnersFail(bool value) external { ownersFail = value; }
+    function getOwners() external view returns (address[] memory) {
+        require(!ownersFail);
+        return safeOwners;
+    }
     function setKnown(bool known) external { knownPerp = known; }
     function setDisabled(bool value) external { disabled = value; }
     function setOwner(address value) external { owner = value; }

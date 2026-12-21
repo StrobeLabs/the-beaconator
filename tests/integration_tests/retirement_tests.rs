@@ -21,7 +21,8 @@ alloy::sol! {
     interface Harness {
         function configure(address module, int88 newRate, uint256 deadline) external;
         function setKnown(bool known) external;
-        function setSafe(uint256 threshold, address safeOwner) external;
+        function setSafe(uint256 threshold, address[] owners) external;
+        function setOwnersFail(bool value) external;
         function setDisabled(bool value) external;
         function setOwner(address value) external;
         function setTimelock(uint256 value) external;
@@ -675,14 +676,16 @@ async fn retire_executes_only_when_this_signer_alone_controls_the_safe() {
         request.nonce = nonce;
         request
     };
-    // (threshold, owner, executes)
-    for (threshold, owner, executes) in [
-        (1, signer, true),
-        (2, signer, false),
-        (1, Address::repeat_byte(0x42), false),
+    let other = Address::repeat_byte(0x42);
+    // (threshold, owners, executes)
+    for (threshold, owners, executes) in [
+        (1, vec![signer], true),
+        (2, vec![signer, other], false),
+        (1, vec![signer, other], false),
+        (1, vec![other], false),
     ] {
         harness
-            .setSafe(U256::from(threshold), owner)
+            .setSafe(U256::from(threshold), owners)
             .send()
             .await
             .unwrap()
@@ -724,4 +727,23 @@ async fn retire_executes_only_when_this_signer_alone_controls_the_safe() {
             );
         }
     }
+    // A status check with a nonce works even when the Safe's owners cannot be read.
+    harness
+        .setOwnersFail(true)
+        .send()
+        .await
+        .unwrap()
+        .get_receipt()
+        .await
+        .unwrap();
+    let mut poll = retire(None, Some(7));
+    poll.status_only = true;
+    let polled = retire_perp(poll, token(), state)
+        .await
+        .unwrap()
+        .into_inner()
+        .data
+        .unwrap();
+    assert_eq!(polled.nonce, Some(7));
+    assert!(polled.proposal_hash.is_some());
 }

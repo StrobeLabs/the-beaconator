@@ -432,20 +432,27 @@ pub async fn retire_perp(
     if request.status_only && request.nonce.is_none() {
         return Ok(retirement_response(response));
     }
-    let safe_owners = SafeOwners::new(safe.address, provider);
-    let threshold = safe_owners
-        .getThreshold()
-        .call()
-        .block(block_id)
-        .await
-        .map_err(|_| Status::BadGateway)?;
-    let owners = safe_owners
-        .getOwners()
-        .call()
-        .block(block_id)
-        .await
-        .map_err(|_| Status::BadGateway)?;
-    let executes = swap_mode(threshold, &owners, state.wallets.signer.address()) == "execute";
+    // A status check never depends on who owns the Safe.
+    let executes = if request.status_only {
+        false
+    } else {
+        let safe_owners = SafeOwners::new(safe.address, provider);
+        let threshold = safe_owners
+            .getThreshold()
+            .call()
+            .block(block_id)
+            .await
+            .map_err(|_| Status::BadGateway)?;
+        let owners = safe_owners
+            .getOwners()
+            .call()
+            .block(block_id)
+            .await
+            .map_err(|_| Status::BadGateway)?;
+        // With a second owner, that owner may want to review the proposal first.
+        owners.len() == 1
+            && swap_mode(threshold, &owners, state.wallets.signer.address()) == "execute"
+    };
     // An executed step takes the Safe's next nonce, whatever nonce a plan asks for. The Safe
     // service is consulted only to allocate a nonce for a new proposal.
     let nonce = match request.nonce {
