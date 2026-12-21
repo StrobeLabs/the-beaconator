@@ -1,5 +1,6 @@
-//! Retirement of v1 perps: the Safe removes the market's beacon from the registry.
-//! Funding is stopped by an operator, outside this flow. Proposals never imply execution.
+//! Retirement of v1 perps, in the order holders need to exit: the Safe first stops
+//! funding by installing the zero funding module, and only once outside positions are
+//! out removes the beacon, which stops the index. Proposals never imply execution.
 use crate::{
     guards::ApiToken,
     models::{ApiResponse, AppState, SafeConfig},
@@ -27,6 +28,9 @@ sol! {
         function owner() external view returns (address);
         function modules() external view returns (address beacon, address fees, address funding, address marginRatios, address priceImpact, address pricing);
         function rates() external view returns (int88 fundingPerDay, uint64 longUtilFeePerDay, uint64 shortUtilFeePerDay, uint40 lastTouch, uint256 lastMark);
+        function governor() external view returns (address);
+        function abdicated(bytes4 selector) external view returns (bool);
+        function setFundingModule(address newFunding) external;
     }
     #[sol(rpc)]
     interface RetirementOwner {
@@ -44,11 +48,11 @@ pub const MULTI_SEND_CALL_ONLY: Address = address!("0x9641d764fc13c8B624c04430C7
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum RetirementIntent {
-    /// Report funding only: an operator stops it, so this never proposes.
+    /// Stop funding: install the zero funding module.
     Funding,
-    /// Remove the beacon from the registry.
+    /// Remove the beacon from the registry, once funding is stopped.
     Beacon,
-    /// Everything this service does for a retirement: beacon removal when asked.
+    /// The next retirement step: the funding stop, then beacon removal when asked.
     Retire,
 }
 
@@ -61,7 +65,8 @@ pub struct RetirementRequest {
     pub propose: bool,
     pub nonce: Option<u64>,
     pub expected_hash: Option<String>,
-    /// With `retire`, also remove the beacon from the registry.
+    /// With `retire`, remove the beacon once funding is stopped. The caller asks only
+    /// when outside positions are out: removing the beacon stops the index.
     #[serde(default)]
     pub unregister_beacon: bool,
     /// Report chain state only: never ask the Safe Transaction Service for a nonce,
@@ -77,7 +82,7 @@ pub struct RetirementResponse {
     pub perp_address: String,
     pub beacon_address: String,
     pub owner: String,
-    /// The funding rate reads zero. Informational: an operator stops funding.
+    /// The zero funding module is installed and the rate reads zero.
     pub funding_stopped: bool,
     pub beacon_registered: bool,
     pub utilization_fees_active: bool,
@@ -95,28 +100,49 @@ pub struct RetirementResponse {
     /// The proposal removes the beacon from the registry.
     #[serde(default)]
     pub includes_beacon: bool,
-    /// Funding is stopped by an operator, never by these proposals.
-    #[serde(default)]
-    pub funding_manual: bool,
 }
 
-/// The step for an intent, and whether it removes the beacon.
+/// What a retirement step proposes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetirementCall {
+    None,
+    StopFunding,
+    UnregisterBeacon,
+}
+
+/// The step for an intent and the call that advances it.
 ///
-/// Funding never gates the beacon: an operator stops it on their own schedule.
+/// Funding stops first. The beacon goes only after, because removing it stops the
+/// index that open positions still settle against.
 pub fn retirement_step(
     intent: &RetirementIntent,
-    rate_zero: bool,
+    stopped: bool,
     registered: bool,
     unregister_beacon: bool,
-) -> (&'static str, bool) {
-    match intent {
-        RetirementIntent::Funding if rate_zero => ("funding_stopped", false),
-        RetirementIntent::Funding => ("funding_manual", false),
-        RetirementIntent::Beacon if registered => ("unregister_beacon", true),
-        RetirementIntent::Beacon => ("beacon_stopped", false),
-        RetirementIntent::Retire if registered && unregister_beacon => ("unregister_beacon", true),
-        RetirementIntent::Retire => ("retired", false),
-    }
+) -> Result<(&'static str, RetirementCall), Status> {
+    Ok(match intent {
+        RetirementIntent::Funding | RetirementIntent::Retire if !stopped => {
+            ("stop_funding", RetirementCall::StopFunding)
+        }
+        RetirementIntent::Funding => ("funding_stopped", RetirementCall::None),
+        RetirementIntent::Beacon if !stopped => return Err(Status::Conflict),
+        RetirementIntent::Beacon if registered => {
+            ("unregister_beacon", RetirementCall::UnregisterBeacon)
+        }
+        RetirementIntent::Beacon => ("beacon_stopped", RetirementCall::None),
+        RetirementIntent::Retire if registered && unregister_beacon => {
+            ("unregister_beacon", RetirementCall::UnregisterBeacon)
+        }
+        RetirementIntent::Retire => ("retired", RetirementCall::None),
+    })
+}
+
+/// The verified zero funding module for v1 perps, from operator configuration only.
+fn zero_module() -> Option<Address> {
+    std::env::var("RETIREMENT_ZERO_FUNDING_MODULE")
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+        .filter(|module: &Address| !module.is_zero())
 }
 
 /// Pack calls for MultiSendCallOnly: operation, to, value, data length, data.
@@ -234,23 +260,47 @@ pub async fn retire_perp(
         .block(block_id)
         .await
         .map_err(|_| Status::BadGateway)?;
-    let rate_zero = rates.fundingPerDay.is_zero();
-    let (step, unregister) = retirement_step(
+    let zero = zero_module();
+    let stopped = zero == Some(modules.funding) && rates.fundingPerDay.is_zero();
+    let (step, call) = retirement_step(
         &request.intent,
-        rate_zero,
+        stopped,
         registered,
         request.unregister_beacon,
-    );
-    // Only the Safe can remove a beacon, so a registry it does not own is a conflict.
-    if unregister && owner_of(registry, provider, block_id).await? != safe.address {
-        return Err(Status::Conflict);
-    }
+    )?;
+    let proposal = match call {
+        RetirementCall::None => None,
+        RetirementCall::StopFunding => {
+            // Status reads report the step even before a module is configured.
+            match zero {
+                Some(zero) => Some((
+                    perp,
+                    stop_funding(&contract, &provider, block_id, safe.address, zero).await?,
+                )),
+                None if request.status_only => None,
+                None => return Err(Status::ServiceUnavailable),
+            }
+        }
+        RetirementCall::UnregisterBeacon => {
+            // Only the Safe can remove a beacon, so a registry it does not own is a conflict.
+            if owner_of(registry, provider, block_id).await? != safe.address {
+                return Err(Status::Conflict);
+            }
+            Some((
+                registry,
+                IBeaconRegistry::unregisterBeaconCall {
+                    beacon: modules.beacon,
+                }
+                .abi_encode(),
+            ))
+        }
+    };
     let mut response = RetirementResponse {
         chain_id: state.provider.chain_id,
         perp_address: perp.to_string(),
         beacon_address: modules.beacon.to_string(),
         owner: owner.to_string(),
-        funding_stopped: rate_zero,
+        funding_stopped: stopped,
         beacon_registered: registered,
         utilization_fees_active: rates.longUtilFeePerDay != 0 || rates.shortUtilFeePerDay != 0,
         step: step.into(),
@@ -259,33 +309,92 @@ pub async fn retire_perp(
         nonce: None,
         proposal_hash: None,
         batched: false,
-        includes_beacon: unregister,
+        includes_beacon: call == RetirementCall::UnregisterBeacon,
         safe_url: format!(
             "https://app.safe.global/transactions/queue?safe={prefix}:{}",
             safe.address
         ),
         proposed: false,
-        funding_manual: true,
     };
-    if !unregister {
+    let Some((target, data)) = proposal else {
         return Ok(retirement_response(response));
-    }
-    let data = IBeaconRegistry::unregisterBeaconCall {
-        beacon: modules.beacon,
-    }
-    .abi_encode();
+    };
     propose(
         state,
         &service,
         safe,
         &request,
-        registry,
+        target,
         data,
         safe_nonce,
         &mut response,
     )
     .await?;
     Ok(retirement_response(response))
+}
+
+/// The calldata that stops funding, once the module and the perp are verified.
+///
+/// A module that does not answer v1's three-argument `funding` with zero would revert
+/// every accrual on the market, so it is called before anything is proposed. Only the
+/// perp's governor may swap it, and an abdicated setter can never be used.
+async fn stop_funding<P: Provider>(
+    contract: &RetirementPerp::RetirementPerpInstance<P>,
+    provider: &P,
+    block_id: BlockId,
+    safe: Address,
+    zero: Address,
+) -> Result<Vec<u8>, Status> {
+    let governor = contract
+        .governor()
+        .call()
+        .block(block_id)
+        .await
+        .map_err(|_| Status::BadGateway)?;
+    if governor != safe {
+        return Err(Status::Conflict);
+    }
+    if contract
+        .abdicated(RetirementPerp::setFundingModuleCall::SELECTOR.into())
+        .call()
+        .block(block_id)
+        .await
+        .map_err(|_| Status::BadGateway)?
+    {
+        return Err(Status::Conflict);
+    }
+    if zero_module_answer(provider, block_id, zero).await? != [0_u8; 32] {
+        return Err(Status::Conflict);
+    }
+    Ok(RetirementPerp::setFundingModuleCall { newFunding: zero }.abi_encode())
+}
+
+/// The raw answer of `funding((uint128,uint128),(uint128,uint128),uint256)`, selector
+/// `0x0a0185c6`, the v1 call. An empty answer means the selector is missing.
+async fn zero_module_answer<P: Provider>(
+    provider: &P,
+    block_id: BlockId,
+    module: Address,
+) -> Result<Vec<u8>, Status> {
+    let input = hex::decode(format!(
+        "0a0185c6{:064x}{:064x}{:064x}{:064x}{:064x}",
+        1_u128 << 96,
+        1_u128 << 96,
+        2_u128 << 96,
+        2_u128 << 96,
+        2_u128 << 96
+    ))
+    .map_err(|_| Status::InternalServerError)?;
+    provider
+        .call(
+            alloy::rpc::types::TransactionRequest::default()
+                .to(module)
+                .input(Bytes::from(input).into()),
+        )
+        .block(block_id)
+        .await
+        .map(|answer| answer.to_vec())
+        .map_err(|_| Status::Conflict)
 }
 
 /// Hash the Safe call; with `propose`, simulate it and submit that exact hash.
@@ -400,37 +509,40 @@ mod tests {
         assert_eq!(packed[87], 0);
     }
 
-    /// Funding is only reported; the beacon goes whatever the rate, and only when asked.
+    /// Funding stops first; the beacon goes only after, and only when asked.
     #[test]
-    fn unit_tests_retirement_step_never_waits_on_funding() {
+    fn unit_tests_retirement_stops_funding_before_the_beacon() {
+        use RetirementCall::*;
         use RetirementIntent::*;
+        let step = |intent, stopped, registered, unregister| {
+            retirement_step(&intent, stopped, registered, unregister)
+        };
         assert_eq!(
-            retirement_step(&Funding, false, true, true),
-            ("funding_manual", false)
+            step(Funding, false, true, true),
+            Ok(("stop_funding", StopFunding))
         );
         assert_eq!(
-            retirement_step(&Funding, true, true, true),
-            ("funding_stopped", false)
+            step(Funding, true, true, true),
+            Ok(("funding_stopped", None))
         );
         assert_eq!(
-            retirement_step(&Beacon, false, true, false),
-            ("unregister_beacon", true)
+            step(Retire, false, true, true),
+            Ok(("stop_funding", StopFunding))
         );
         assert_eq!(
-            retirement_step(&Beacon, false, false, false),
-            ("beacon_stopped", false)
+            step(Retire, true, true, true),
+            Ok(("unregister_beacon", UnregisterBeacon))
+        );
+        assert_eq!(step(Retire, true, true, false), Ok(("retired", None)));
+        assert_eq!(step(Retire, true, false, true), Ok(("retired", None)));
+        assert_eq!(step(Beacon, false, true, false), Err(Status::Conflict));
+        assert_eq!(
+            step(Beacon, true, true, false),
+            Ok(("unregister_beacon", UnregisterBeacon))
         );
         assert_eq!(
-            retirement_step(&Retire, false, true, true),
-            ("unregister_beacon", true)
-        );
-        assert_eq!(
-            retirement_step(&Retire, false, true, false),
-            ("retired", false)
-        );
-        assert_eq!(
-            retirement_step(&Retire, true, false, true),
-            ("retired", false)
+            step(Beacon, true, false, false),
+            Ok(("beacon_stopped", None))
         );
     }
 }

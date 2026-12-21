@@ -1,9 +1,10 @@
 use crate::test_utils::{AnvilManager, create_simple_test_app_state, load_contract_bytecode};
 use alloy::{
     network::{EthereumWallet, TransactionBuilder},
-    primitives::{Address, aliases::I88},
-    providers::{Provider, ProviderBuilder},
+    primitives::{Address, Bytes, U256, address, hex},
+    providers::{Provider, ProviderBuilder, ext::AnvilApi},
     rpc::types::TransactionRequest,
+    sol_types::SolCall,
 };
 use rocket::{State, http::Status, serde::json::Json};
 use the_beaconator::{
@@ -15,12 +16,60 @@ use the_beaconator::{
 alloy::sol! {
     #[sol(rpc)]
     interface Harness {
-        function setRate(int88 value) external;
         function setRegistered(bool value) external;
         function setKnown(bool known) external;
         function setOwner(address value) external;
+        function setDisabled(bool value) external;
+        function setFundingModule(address module) external;
+        function funding() external view returns (address);
         function registered() external view returns (bool);
     }
+}
+
+/// The configured zero module. Every retirement test uses this one address, so the
+/// process-wide setting never differs between tests running side by side.
+const ZERO: Address = address!("0x00000000000000000000000000000000000Fee00");
+
+/// Install a module at ZERO that answers every call with 32 zero bytes, and name it.
+async fn install_zero_module<P: Provider + AnvilApi<alloy::network::Ethereum>>(provider: &P) {
+    provider
+        .anvil_set_code(
+            ZERO,
+            Bytes::from(hex::decode("600060005260206000f3").unwrap()),
+        )
+        .await
+        .unwrap();
+    // SAFETY: every test sets the same value before reading it.
+    unsafe { std::env::set_var("RETIREMENT_ZERO_FUNDING_MODULE", ZERO.to_string()) };
+}
+
+/// Execute a call as the Safe would: the harness is the Safe. Anvil signs for the
+/// impersonated Safe, so the call goes through a provider without a wallet.
+async fn as_safe(rpc_url: &str, safe: Address, to: Address, data: Vec<u8>) {
+    let provider = ProviderBuilder::new()
+        .disable_recommended_fillers()
+        .connect_http(rpc_url.parse().unwrap());
+    provider.anvil_impersonate_account(safe).await.unwrap();
+    provider
+        .anvil_set_balance(safe, U256::from(10_u128.pow(18)))
+        .await
+        .unwrap();
+    provider
+        .send_transaction(
+            TransactionRequest::default()
+                .from(safe)
+                .to(to)
+                .input(Bytes::from(data).into()),
+        )
+        .await
+        .unwrap()
+        .get_receipt()
+        .await
+        .unwrap();
+    provider
+        .anvil_stop_impersonating_account(safe)
+        .await
+        .unwrap();
 }
 
 fn request(perp: Address, intent: RetirementIntent) -> Json<RetirementRequest> {
@@ -95,55 +144,51 @@ async fn deploy_harness<P: Provider>(provider: &P) -> Address {
         .unwrap()
 }
 
-/// A v1 retirement removes the beacon without waiting on funding, binds the exact
-/// proposal, and simulates it as the Safe before submitting.
+/// Funding stops first, through the zero module; the beacon goes only after, when asked.
 #[tokio::test]
 #[ignore = "requires Anvil and compiled Solidity fixtures"]
-async fn v1_retirement_removes_the_beacon_whatever_the_funding_rate() {
+async fn v1_retirement_stops_funding_before_removing_the_beacon() {
     let anvil = AnvilManager::new().await;
     let provider = ProviderBuilder::new()
         .wallet(EthereumWallet::from(anvil.deployer_signer()))
         .connect_http(anvil.rpc_url().parse().unwrap());
+    install_zero_module(&provider).await;
     let perp = deploy_harness(&provider).await;
     let harness = Harness::new(perp, &provider);
     let app = harness_app(anvil.rpc_url(), perp).await;
     let state = State::from(&app);
 
-    // Funding is reported, never proposed: an operator stops it.
-    let funding = call(state, request(perp, RetirementIntent::Funding))
-        .await
-        .unwrap();
-    assert_eq!(funding.step, "funding_manual");
-    assert!(funding.funding_manual && !funding.funding_stopped);
-    assert!(funding.proposal_hash.is_none());
-
-    // Beacon removal does not wait for funding.
-    let beacon = call(state, request(perp, RetirementIntent::Beacon))
-        .await
-        .unwrap();
-    assert_eq!(beacon.step, "unregister_beacon");
-    assert!(beacon.includes_beacon && !beacon.batched);
-    assert!(beacon.proposal_hash.is_some());
-
-    // Retire removes the beacon only when asked; a shared beacon stays.
-    let kept = call(state, retire(perp, false)).await.unwrap();
-    assert_eq!(kept.step, "retired");
-    assert!(kept.proposal_hash.is_none());
+    // The first step stops funding, as one exact proposal.
     let plan = call(state, retire(perp, true)).await.unwrap();
-    assert_eq!(plan.step, "unregister_beacon");
-    assert_eq!(plan.proposal_hash, beacon.proposal_hash);
+    assert_eq!(plan.step, "stop_funding");
+    assert!(!plan.funding_stopped && !plan.includes_beacon);
+    assert!(plan.proposal_hash.is_some());
+    assert_eq!(
+        call(state, request(perp, RetirementIntent::Funding))
+            .await
+            .unwrap()
+            .proposal_hash,
+        plan.proposal_hash
+    );
+    // The beacon cannot go while funding runs.
+    assert_eq!(
+        call(state, request(perp, RetirementIntent::Beacon))
+            .await
+            .unwrap_err(),
+        Status::Conflict
+    );
 
     // A status check never asks the Safe service for a nonce...
     let mut observe = retire(perp, true);
     observe.nonce = None;
     observe.status_only = true;
     let observed = call(state, observe).await.unwrap();
+    assert_eq!(observed.step, "stop_funding");
     assert!(observed.nonce.is_none() && observed.proposal_hash.is_none());
     // ...while allocating one needs it, and it is unreachable here.
     let mut fresh = retire(perp, true);
     fresh.nonce = None;
     assert_eq!(call(state, fresh).await.unwrap_err(), Status::BadGateway);
-
     let mut contradictory = retire(perp, true);
     contradictory.status_only = true;
     contradictory.propose = true;
@@ -155,14 +200,39 @@ async fn v1_retirement_removes_the_beacon_whatever_the_funding_rate() {
     wrong.propose = true;
     wrong.expected_hash = Some(format!("0x{}", "00".repeat(32)));
     assert_eq!(call(state, wrong).await.unwrap_err(), Status::Conflict);
-
     // The exact hash simulates as the Safe and reaches the (unreachable) service.
     let mut propose = retire(perp, true);
     propose.propose = true;
     propose.expected_hash = plan.proposal_hash.clone();
     assert_eq!(call(state, propose).await.unwrap_err(), Status::BadGateway);
 
-    // After the Safe executes, the market is retired whatever the funding rate.
+    // The Safe executes the funding stop.
+    as_safe(
+        anvil.rpc_url(),
+        perp,
+        perp,
+        Harness::setFundingModuleCall { module: ZERO }.abi_encode(),
+    )
+    .await;
+    assert_eq!(harness.funding().call().await.unwrap(), ZERO);
+    let stopped = call(state, request(perp, RetirementIntent::Funding))
+        .await
+        .unwrap();
+    assert_eq!(stopped.step, "funding_stopped");
+    assert!(stopped.funding_stopped && stopped.proposal_hash.is_none());
+
+    // Retire keeps the beacon until asked: outside positions settle against its index.
+    let kept = call(state, retire(perp, false)).await.unwrap();
+    assert_eq!(kept.step, "retired");
+    assert!(kept.proposal_hash.is_none() && kept.beacon_registered);
+    let beacon = call(state, retire(perp, true)).await.unwrap();
+    assert_eq!(beacon.step, "unregister_beacon");
+    assert!(beacon.includes_beacon && beacon.proposal_hash.is_some());
+    let mut propose = retire(perp, true);
+    propose.propose = true;
+    propose.expected_hash = beacon.proposal_hash.clone();
+    assert_eq!(call(state, propose).await.unwrap_err(), Status::BadGateway);
+
     harness
         .setRegistered(false)
         .send()
@@ -173,7 +243,7 @@ async fn v1_retirement_removes_the_beacon_whatever_the_funding_rate() {
         .unwrap();
     let done = call(state, retire(perp, true)).await.unwrap();
     assert_eq!(done.step, "retired");
-    assert!(!done.beacon_registered && !done.funding_stopped);
+    assert!(done.funding_stopped && !done.beacon_registered);
     assert_eq!(
         call(state, request(perp, RetirementIntent::Beacon))
             .await
@@ -181,36 +251,66 @@ async fn v1_retirement_removes_the_beacon_whatever_the_funding_rate() {
             .step,
         "beacon_stopped"
     );
+}
 
-    // An operator's funding stop shows up in the report.
+/// A module that does not answer v1's funding call with zero would revert every
+/// accrual on the market, so it is never proposed.
+#[tokio::test]
+#[ignore = "requires Anvil and compiled Solidity fixtures"]
+async fn v1_retirement_refuses_a_module_that_does_not_answer_zero() {
+    let anvil = AnvilManager::new().await;
+    let provider = ProviderBuilder::new()
+        .wallet(EthereumWallet::from(anvil.deployer_signer()))
+        .connect_http(anvil.rpc_url().parse().unwrap());
+    install_zero_module(&provider).await;
+    // A reverting module: PUSH0 PUSH0 REVERT.
+    provider
+        .anvil_set_code(ZERO, Bytes::from(hex::decode("5f5ffd").unwrap()))
+        .await
+        .unwrap();
+    let perp = deploy_harness(&provider).await;
+    let app = harness_app(anvil.rpc_url(), perp).await;
+    let state = State::from(&app);
+    assert_eq!(
+        call(state, retire(perp, true)).await.unwrap_err(),
+        Status::Conflict
+    );
+}
+
+/// Only a v1 perp governed and owned by the Safe, with its setter intact, is retired here.
+#[tokio::test]
+#[ignore = "requires Anvil and compiled Solidity fixtures"]
+async fn v1_retirement_refuses_unknown_foreign_or_abdicated_perps() {
+    let anvil = AnvilManager::new().await;
+    let provider = ProviderBuilder::new()
+        .wallet(EthereumWallet::from(anvil.deployer_signer()))
+        .connect_http(anvil.rpc_url().parse().unwrap());
+    install_zero_module(&provider).await;
+    let perp = deploy_harness(&provider).await;
+    let harness = Harness::new(perp, &provider);
+    let app = harness_app(anvil.rpc_url(), perp).await;
+    let state = State::from(&app);
+
     harness
-        .setRate(I88::ZERO)
+        .setDisabled(true)
         .send()
         .await
         .unwrap()
         .get_receipt()
         .await
         .unwrap();
-    let stopped = call(state, request(perp, RetirementIntent::Funding))
+    assert_eq!(
+        call(state, retire(perp, true)).await.unwrap_err(),
+        Status::Conflict
+    );
+    harness
+        .setDisabled(false)
+        .send()
+        .await
+        .unwrap()
+        .get_receipt()
         .await
         .unwrap();
-    assert_eq!(stopped.step, "funding_stopped");
-    assert!(stopped.funding_stopped);
-}
-
-/// Only a v1 perp owned by the Safe is retired here.
-#[tokio::test]
-#[ignore = "requires Anvil and compiled Solidity fixtures"]
-async fn v1_retirement_refuses_unknown_or_foreign_perps() {
-    let anvil = AnvilManager::new().await;
-    let provider = ProviderBuilder::new()
-        .wallet(EthereumWallet::from(anvil.deployer_signer()))
-        .connect_http(anvil.rpc_url().parse().unwrap());
-    let perp = deploy_harness(&provider).await;
-    let harness = Harness::new(perp, &provider);
-    let app = harness_app(anvil.rpc_url(), perp).await;
-    let state = State::from(&app);
-
     harness
         .setOwner(Address::repeat_byte(0x42))
         .send()
