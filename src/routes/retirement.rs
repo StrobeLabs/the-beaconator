@@ -71,7 +71,8 @@ pub struct RetirementRequest {
     pub unregister_beacon: bool,
     /// Report chain state only: never ask the Safe Transaction Service for a nonce,
     /// so a polled status page spends none of its request quota. `nonce` and
-    /// `proposal_hash` are null unless the caller supplies the nonce itself.
+    /// `proposal_hash` are null unless the caller supplies the nonce itself, and
+    /// always null for the funding stop, whose module is verified only when planned.
     #[serde(default)]
     pub status_only: bool,
 }
@@ -270,17 +271,16 @@ pub async fn retire_perp(
     )?;
     let proposal = match call {
         RetirementCall::None => None,
-        RetirementCall::StopFunding => {
-            // Status reads report the step even before a module is configured.
-            match zero {
-                Some(zero) => Some((
-                    perp,
-                    stop_funding(&contract, &provider, block_id, safe.address, zero).await?,
-                )),
-                None if request.status_only => None,
-                None => return Err(Status::ServiceUnavailable),
-            }
-        }
+        // A status read reports the step only: the module is verified, and the
+        // call built, when a proposal is planned.
+        RetirementCall::StopFunding if request.status_only => None,
+        RetirementCall::StopFunding => match zero {
+            Some(zero) => Some((
+                perp,
+                stop_funding(&contract, &provider, block_id, safe.address, zero).await?,
+            )),
+            None => return Err(Status::ServiceUnavailable),
+        },
         RetirementCall::UnregisterBeacon => {
             // Only the Safe can remove a beacon, so a registry it does not own is a conflict.
             if owner_of(registry, provider, block_id).await? != safe.address {
