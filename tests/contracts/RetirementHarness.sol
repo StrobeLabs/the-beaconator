@@ -1,40 +1,44 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
+/// One contract plays a v1 perp, its factory and guard hook, the beacon
+/// registry and the Safe, so retirement reads all resolve against it.
 contract RetirementHarness {
-    address public funding;
     int88 public rate = 1;
-    uint256 public pending;
+    address public funding;
+    bool public disabled;
     uint256 public nonce;
     bool public registered = true;
     bool public knownPerp = true;
-    bool public disabled;
-    bool public touchFails;
-    uint256 public timelock;
     address public owner = address(this);
 
-    function configure(address module, int88 newRate, uint256 deadline) external {
-        funding = module;
-        rate = newRate;
-        pending = deadline;
-    }
+    function setRate(int88 value) external { rate = value; }
+    function setRegistered(bool value) external { registered = value; }
     function setKnown(bool known) external { knownPerp = known; }
-    function setDisabled(bool value) external { disabled = value; }
     function setOwner(address value) external { owner = value; }
-    function setTimelock(uint256 value) external { timelock = value; }
-    function setTouchFails(bool value) external { touchFails = value; }
-    function perps(address) external view returns (bool) { return knownPerp; }
+    function setDisabled(bool value) external { disabled = value; }
+
+    // v0 factory: never a member, so only the v1 check can claim the perp.
+    function perps(address) external pure returns (bool) { return false; }
+    // v1 factory and guard hook.
+    function PERP_GUARD_HOOK() external view returns (address) { return address(this); }
+    function poolId() external pure returns (bytes32) { return bytes32(uint256(1)); }
+    function perps(bytes32) external view returns (address) { return knownPerp ? address(this) : address(0); }
+
     function modules() external view returns (address, address, address, address, address, address) {
         return (address(this), address(0), funding, address(0), address(0), address(0));
     }
-    function rates() external view returns (int88, uint64, uint64, uint40) {
-        return (rate, 1, 1, uint40(block.timestamp));
+    function rates() external view returns (int88, uint64, uint64, uint40, uint256) {
+        return (rate, 1, 1, uint40(block.timestamp), 0);
     }
-    function executableAt(bytes calldata) external view returns (uint256) { return pending; }
+    function governor() external view returns (address) { return owner; }
     function abdicated(bytes4) external view returns (bool) { return disabled; }
+    // v1 applies the module and refreshes the cached rate in one call.
+    function setFundingModule(address module) external {
+        require(msg.sender == owner && !disabled);
+        funding = module;
+        rate = 0;
+    }
     function isBeaconRegistered(address) external view returns (bool) { return registered; }
     function unregisterBeacon(address) external { require(msg.sender == owner); registered = false; }
-    function submit(bytes calldata) external view { require(!disabled); }
-    function setFundingModule(address module) external { funding = module; }
-    function touch() external { require(!touchFails); rate = 0; }
 }
