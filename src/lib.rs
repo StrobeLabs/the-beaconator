@@ -515,7 +515,7 @@ pub async fn create_rocket() -> Rocket<Build> {
 
     // Factories from earlier contract releases whose perps are still live. Optional,
     // comma-separated; a malformed entry fails startup so a typo cannot silently lock
-    // `/retire_perp` and `deposit_liquidity_for_perp` out of an old market.
+    // `deposit_liquidity_for_perp` out of an old market.
     let legacy_perp_factories: Vec<Address> = env::var("LEGACY_PERP_FACTORY_ADDRESSES")
         .ok()
         .map(|raw| {
