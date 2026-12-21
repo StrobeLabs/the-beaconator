@@ -12,12 +12,19 @@ contract RetirementHarness {
     bool public touchFails;
     uint256 public timelock;
     address public owner = address(this);
+    uint256 public getThreshold = 2;
+    address[] internal safeOwners;
 
     function configure(address module, int88 newRate, uint256 deadline) external {
         funding = module;
         rate = newRate;
         pending = deadline;
     }
+    function setSafe(uint256 threshold, address safeOwner) external {
+        getThreshold = threshold;
+        safeOwners = [safeOwner];
+    }
+    function getOwners() external view returns (address[] memory) { return safeOwners; }
     function setKnown(bool known) external { knownPerp = known; }
     function setDisabled(bool value) external { disabled = value; }
     function setOwner(address value) external { owner = value; }

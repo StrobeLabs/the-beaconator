@@ -21,6 +21,7 @@ alloy::sol! {
     interface Harness {
         function configure(address module, int88 newRate, uint256 deadline) external;
         function setKnown(bool known) external;
+        function setSafe(uint256 threshold, address safeOwner) external;
         function setDisabled(bool value) external;
         function setOwner(address value) external;
         function setTimelock(uint256 value) external;
@@ -620,4 +621,107 @@ async fn retire_after_funding_stop_proposes_only_beacon_removal() {
         .unwrap();
     assert_eq!(funding.step, "retired");
     assert!(funding.proposal_hash.is_none());
+}
+
+/// A 1-of-1 Safe owned by this service's signer executes the step at the Safe's next nonce
+/// and never uses the Safe service. With a second signature required it proposes.
+#[tokio::test]
+#[ignore = "requires Anvil and compiled Solidity fixtures"]
+async fn retire_executes_only_when_this_signer_alone_controls_the_safe() {
+    let anvil = AnvilManager::new().await;
+    let provider = ProviderBuilder::new()
+        .wallet(EthereumWallet::from(anvil.deployer_signer()))
+        .connect_http(anvil.rpc_url().parse().unwrap());
+    let perp = deploy(&provider, "RetirementHarness").await;
+    let zero: Address = "0x8e562a533a92B47F9cF14300e42d6822a81aD4e1"
+        .parse()
+        .unwrap();
+    provider
+        .anvil_set_code(
+            zero,
+            Bytes::from(hex::decode("600060005260206000f3").unwrap()),
+        )
+        .await
+        .unwrap();
+    let mut app = create_simple_test_app_state().await;
+    app.provider.read_provider = std::sync::Arc::new(
+        the_beaconator::services::rpc::RpcConfig::build_read_only_provider(anvil.rpc_url())
+            .unwrap(),
+    );
+    app.provider.chain_id = 42161;
+    app.contracts.perp_factory = perp;
+    app.contracts.perpcity_registry = perp;
+    app.contracts.safe = Some(SafeConfig {
+        address: perp,
+        tx_service_url: Some("http://127.0.0.1:1".into()),
+        api_key: None,
+    });
+    let harness = Harness::new(perp, &provider);
+    harness
+        .configure(zero, I88::ONE, U256::ZERO)
+        .send()
+        .await
+        .unwrap()
+        .get_receipt()
+        .await
+        .unwrap();
+    let signer = app.wallets.signer.address();
+    let state = State::from(&app);
+    let token = || ApiToken("test_token".into());
+    let retire = |hash: Option<String>, nonce: Option<u64>| {
+        let mut request = request(perp, RetirementIntent::Retire);
+        request.propose = hash.is_some();
+        request.expected_hash = hash;
+        request.nonce = nonce;
+        request
+    };
+    // (threshold, owner, executes)
+    for (threshold, owner, executes) in [
+        (1, signer, true),
+        (2, signer, false),
+        (1, Address::repeat_byte(0x42), false),
+    ] {
+        harness
+            .setSafe(U256::from(threshold), owner)
+            .send()
+            .await
+            .unwrap()
+            .get_receipt()
+            .await
+            .unwrap();
+        let plan = retire_perp(retire(None, Some(7)), token(), state)
+            .await
+            .unwrap()
+            .into_inner()
+            .data
+            .unwrap();
+        assert_eq!(plan.step, "refresh_rate");
+        assert_eq!(plan.nonce, Some(if executes { plan.safe_nonce } else { 7 }));
+        // Planning asks the (unreachable) Safe service for a nonce only to propose.
+        let fresh = retire_perp(retire(None, None), token(), state).await;
+        assert_eq!(fresh.is_ok(), executes);
+        // A proposal reaches the unreachable Safe service. The execution itself is covered by
+        // retirement_execution_tests, which needs a wallet pool.
+        if !executes {
+            assert_eq!(
+                retire_perp(
+                    retire(plan.proposal_hash.clone(), plan.nonce),
+                    token(),
+                    state
+                )
+                .await
+                .unwrap_err(),
+                Status::BadGateway
+            );
+        }
+        // A stale nonce never carries out a different transaction.
+        if executes {
+            assert_eq!(
+                retire_perp(retire(plan.proposal_hash, Some(7)), token(), state)
+                    .await
+                    .unwrap_err(),
+                Status::Conflict
+            );
+        }
+    }
 }

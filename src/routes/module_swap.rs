@@ -515,7 +515,7 @@ pub async fn swap_v1_modules(
 
 /// Sign the Safe transaction with the owner key and submit it from a pool wallet. Returns the
 /// transaction hash and whether its receipt confirmed the execution.
-async fn execute(
+pub(crate) async fn execute(
     state: &AppState,
     safe: Address,
     call: SafeCall<'_>,

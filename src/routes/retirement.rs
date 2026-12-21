@@ -1,8 +1,15 @@
-//! Retirement of the v0.1.0 perps this service deploys. Proposals never imply execution.
+//! Retirement of the v0.1.0 perps this service deploys.
+//!
+//! A 1-of-1 Safe owned by this service's `PRIVATE_KEY` signer (testnet) executes the step
+//! directly, as `module_swap` does. Any other Safe gets a proposal, which never implies
+//! execution.
 use crate::{
     guards::ApiToken,
     models::{ApiResponse, AppState},
-    routes::IBeaconRegistry,
+    routes::{
+        IBeaconRegistry,
+        module_swap::{SafeOwners, execute, swap_mode},
+    },
     services::{
         perp::perp_factory_of,
         safe::{SafeCall, SafeOperation, SafeTransactionService},
@@ -96,6 +103,13 @@ pub struct RetirementResponse {
     /// The proposal also removes the beacon from the registry.
     #[serde(default)]
     pub includes_beacon: bool,
+    /// The `execTransaction` hash, when a 1-of-1 Safe ran the step directly.
+    #[serde(default)]
+    pub tx_hash: Option<String>,
+    /// True only once a receipt confirmed the execution. With `tx_hash` set and this false,
+    /// the transaction was sent but its receipt could not be read: check the hash.
+    #[serde(default)]
+    pub executed: bool,
 }
 
 fn zero_module(chain: u64) -> Result<Address, Status> {
@@ -406,6 +420,8 @@ pub async fn retire_perp(
             safe.address
         ),
         proposed: false,
+        tx_hash: None,
+        executed: false,
     };
     if request.status_only && request.propose {
         return Err(Status::BadRequest);
@@ -413,10 +429,28 @@ pub async fn retire_perp(
     if calls.is_empty() {
         return Ok(retirement_response(response));
     }
-    // The Safe service is consulted only to allocate a nonce for a new proposal.
+    if request.status_only && request.nonce.is_none() {
+        return Ok(retirement_response(response));
+    }
+    let safe_owners = SafeOwners::new(safe.address, provider);
+    let threshold = safe_owners
+        .getThreshold()
+        .call()
+        .block(block_id)
+        .await
+        .map_err(|_| Status::BadGateway)?;
+    let owners = safe_owners
+        .getOwners()
+        .call()
+        .block(block_id)
+        .await
+        .map_err(|_| Status::BadGateway)?;
+    let executes = swap_mode(threshold, &owners, state.wallets.signer.address()) == "execute";
+    // An executed step takes the Safe's next nonce, whatever nonce a plan asks for. The Safe
+    // service is consulted only to allocate a nonce for a new proposal.
     let nonce = match request.nonce {
+        _ if executes => safe_nonce,
         Some(n) => n,
-        None if request.status_only => return Ok(retirement_response(response)),
         None => service
             .get_nonce(safe.address)
             .await
@@ -439,7 +473,7 @@ pub async fn retire_perp(
             .as_ref()
             .and_then(|s| s.parse::<B256>().ok())
             != Some(hash)
-            || request.nonce.is_none()
+            || request.nonce != Some(nonce)
         {
             return Err(Status::Conflict);
         }
@@ -463,6 +497,13 @@ pub async fn retire_perp(
                 .map(|_| ()),
         }
         .map_err(|_| Status::Conflict)?;
+        if executes {
+            let (tx_hash, executed) = execute(state, safe.address, safe_call, hash).await?;
+            tracing::info!("retire_perp: {perp} step {step} nonce {nonce} tx {tx_hash:#x}");
+            response.tx_hash = Some(format!("{tx_hash:#x}"));
+            response.executed = executed;
+            return Ok(retirement_response(response));
+        }
         if !service
             .proposal_exists(hash)
             .await
@@ -487,7 +528,11 @@ pub async fn retire_perp(
 fn retirement_response(response: RetirementResponse) -> Json<ApiResponse<RetirementResponse>> {
     Json(ApiResponse {
         success: true,
-        message: if response.proposed {
+        message: if response.executed {
+            "Safe transaction executed"
+        } else if response.tx_hash.is_some() {
+            "Safe transaction sent; its receipt could not be read"
+        } else if response.proposed {
             "Safe proposal submitted; execution remains pending"
         } else {
             "Retirement state verified"
