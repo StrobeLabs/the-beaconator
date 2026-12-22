@@ -166,6 +166,7 @@ V1_FEES_MODULE_ADDRESS=0x...                  # and V1_FUNDING_ / V1_MARGIN_RATI
                                               # V1_PRICE_IMPACT_ / V1_PRICING_MODULE_ADDRESS
 V1_MARGIN_RATIOS_ALLOWED=0x...,0x...         # optional: other leverage-tier modules a v1 perp may name
 V1_FEES_ALLOWED=0x...,0x...                  # optional: other fee-tier modules a v1 perp may name
+V1_PRICE_IMPACT_ALLOWED=0x...,0x...          # optional: other price-window (priceImpactBound) modules
 ```
 
 ## v1 beacon kind (cutover plan row 2c)

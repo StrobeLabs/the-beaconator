@@ -376,6 +376,10 @@ pub struct V1Contracts {
     /// comma-separated), for markets with a different fee tier. `fees_module` is always
     /// allowed.
     pub fees_allowed: Vec<Address>,
+    /// Other PriceImpact modules a v1 perp may name at creation or be swapped to (env
+    /// `V1_PRICE_IMPACT_ALLOWED`, comma-separated), for markets with a different price
+    /// window (`priceImpactBound`). `price_impact_module` is always allowed.
+    pub price_impact_allowed: Vec<Address>,
 }
 
 #[derive(Clone)]

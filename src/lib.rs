@@ -211,6 +211,7 @@ fn load_v1_contracts() -> Option<models::V1Contracts> {
         pricing_module: addr(7),
         margin_ratios_allowed: parse_address_list("V1_MARGIN_RATIOS_ALLOWED"),
         fees_allowed: parse_address_list("V1_FEES_ALLOWED"),
+        price_impact_allowed: parse_address_list("V1_PRICE_IMPACT_ALLOWED"),
     };
     tracing::info!("v1 deployment configured: {:?}", v1);
     Some(v1)
@@ -266,6 +267,7 @@ fn audit_environment() {
         "LEGACY_PERP_FACTORY_ADDRESSES",
         "V1_MARGIN_RATIOS_ALLOWED",
         "V1_FEES_ALLOWED",
+        "V1_PRICE_IMPACT_ALLOWED",
     ];
     const ADDRESS_VARS_OPTIONAL: &[&str] = &[
         // v1 deployment (perpcity-contracts v1.0.0, beacons f762da1); all or none, see

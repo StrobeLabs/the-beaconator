@@ -113,6 +113,7 @@ pub(super) async fn harness_app(rpc_url: &str, harness: Address) -> AppState {
         pricing_module: Address::ZERO,
         margin_ratios_allowed: Vec::new(),
         fees_allowed: Vec::new(),
+        price_impact_allowed: Vec::new(),
     });
     app.contracts.safe = Some(SafeConfig {
         address: harness,
