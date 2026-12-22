@@ -1,18 +1,27 @@
-//! Which MarginRatios and Fees modules a new v1 perp gets.
+//! Which MarginRatios, Fees and PriceImpact modules a new v1 perp gets.
 //!
-//! Each kind has a default (`V1_MARGIN_RATIOS_MODULE_ADDRESS`, `V1_FEES_MODULE_ADDRESS`)
-//! and an allowlist of other modules (`V1_MARGIN_RATIOS_ALLOWED`, `V1_FEES_ALLOWED`). A
-//! request names a module by address, or a MarginRatios module by its leverage ("5x"),
-//! matched against each allowed module's live taker init ratio. Anything else is refused,
-//! so a typo cannot create a market with the wrong leverage or fees.
+//! Each kind has a default (`V1_MARGIN_RATIOS_MODULE_ADDRESS`, `V1_FEES_MODULE_ADDRESS`,
+//! `V1_PRICE_IMPACT_MODULE_ADDRESS`) and an allowlist of other modules
+//! (`V1_MARGIN_RATIOS_ALLOWED`, `V1_FEES_ALLOWED`, `V1_PRICE_IMPACT_ALLOWED`). A request
+//! names a module by address, or a MarginRatios module by its leverage ("5x"), matched
+//! against each allowed module's live taker init ratio. Anything else is refused, so a typo
+//! cannot create a market with the wrong leverage, fees or price window.
+//!
+//! The three together must keep the liquidation rule (`check_liquidation_rule`).
 
-use alloy::primitives::Address;
+use alloy::eips::BlockId;
+use alloy::primitives::{Address, U256};
 use alloy::providers::Provider;
 
 use crate::models::V1Contracts;
-use crate::routes::{IFeesV1, IMarginRatiosV1};
+use crate::routes::{IFeesV1, IMarginRatiosV1, IPriceImpactV1};
 
 const E6: u64 = 1_000_000;
+const WAD: u64 = 1_000_000_000_000_000_000;
+
+/// perpcity-contracts `MAX_PROTOCOL_FEE` (1e6 scale): 1%. `Fees.maxSwapFee()` leaves the
+/// protocol fee out; the liquidation rule budgets for its cap (TRUST_ASSUMPTIONS §2.4).
+pub const MAX_PROTOCOL_FEE_E6: u64 = 10_000;
 
 /// The default module first, then each allowlisted module once.
 pub fn candidates(default: Address, allowed: &[Address]) -> Vec<Address> {
@@ -70,6 +79,133 @@ pub fn resolve_fees_module(
         allowed,
         requested,
     )
+}
+
+/// The PriceImpact module (the price window) a new perp gets, by the same rule.
+pub fn resolve_price_impact_module(
+    default: Address,
+    allowed: &[Address],
+    requested: Option<Address>,
+) -> Result<Address, String> {
+    resolve_module(
+        "price_impact_module",
+        "V1_PRICE_IMPACT_ALLOWED",
+        default,
+        allowed,
+        requested,
+    )
+}
+
+/// Smallest taker liquidation margin ratio (1e6 scale, rounded up) the liquidation rule
+/// allows (perpcity-contracts TRUST_ASSUMPTIONS §2.1, without its off-chain safety buffer):
+///
+/// `takerLiq >= δ + maxSwapFee × (1 + δ) + liqFee`
+///
+/// `δ` is `PriceImpact.priceImpactBound()` (WAD, 1e18 = 100%), `maxSwapFee` is
+/// `Fees.maxSwapFee()` plus the 1% protocol-fee cap (§2.4) and `liqFee` is `Fees.liqFee()`,
+/// both 1e6. Exact integer arithmetic in WAD²; saturates rather than overflow on absurd
+/// module values, which then fail the rule.
+pub fn min_taker_liq_ratio(
+    price_impact_bound_wad: U256,
+    max_swap_fee_e6: U256,
+    liq_fee_e6: u32,
+) -> U256 {
+    let wad = U256::from(WAD);
+    let e12 = U256::from(WAD / E6);
+    let delta = price_impact_bound_wad;
+    let swap_wad = max_swap_fee_e6
+        .saturating_add(U256::from(MAX_PROTOCOL_FEE_E6))
+        .saturating_mul(e12);
+    let total = delta
+        .saturating_mul(wad)
+        .saturating_add(swap_wad.saturating_mul(wad.saturating_add(delta)))
+        .saturating_add(
+            U256::from(liq_fee_e6)
+                .saturating_mul(e12)
+                .saturating_mul(wad),
+        );
+    let unit = wad * e12;
+    let quotient = total / unit;
+    if total % unit == U256::ZERO {
+        quotient
+    } else {
+        quotient.saturating_add(U256::from(1))
+    }
+}
+
+/// Refuses a module set whose taker liquidation ratio is below `min_taker_liq_ratio`: a
+/// liquidation could then close at the adverse edge of the price window, pay the largest
+/// swap fee and the liquidation fee, and leave bad debt.
+pub fn check_liquidation_rule(
+    taker_liq_e6: u32,
+    price_impact_bound_wad: U256,
+    max_swap_fee_e6: U256,
+    liq_fee_e6: u32,
+) -> Result<(), String> {
+    let min = min_taker_liq_ratio(price_impact_bound_wad, max_swap_fee_e6, liq_fee_e6);
+    if U256::from(taker_liq_e6) >= min {
+        return Ok(());
+    }
+    Err(format!(
+        "taker liquidation ratio {taker_liq_e6} (1e6 scale) is below {min}, the liquidation \
+         rule's minimum: priceImpactBound {price_impact_bound_wad} (1e18) + (maxSwapFee \
+         {max_swap_fee_e6} + {MAX_PROTOCOL_FEE_E6} protocol cap) x (1 + bound) + liqFee \
+         {liq_fee_e6} (1e6)"
+    ))
+}
+
+/// The on-chain inputs of the liquidation rule for one Fees, MarginRatios and PriceImpact
+/// module set.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiquidationInputs {
+    pub taker_liq: u32,
+    pub price_impact_bound: U256,
+    pub max_swap_fee: U256,
+    pub liq_fee: u32,
+}
+
+impl LiquidationInputs {
+    pub fn check(&self) -> Result<(), String> {
+        check_liquidation_rule(
+            self.taker_liq,
+            self.price_impact_bound,
+            self.max_swap_fee,
+            self.liq_fee,
+        )
+    }
+}
+
+/// Reads the liquidation rule's inputs from the modules a perp will have, at `block` (latest
+/// when `None`).
+pub async fn read_liquidation_inputs<P: Provider>(
+    provider: &P,
+    fees: Address,
+    margin_ratios: Address,
+    price_impact: Address,
+    block: Option<BlockId>,
+) -> Result<LiquidationInputs, String> {
+    let block = block.unwrap_or_else(BlockId::latest);
+    let fees_c = IFeesV1::new(fees, provider);
+    let ratios_c = IMarginRatiosV1::new(margin_ratios, provider);
+    let impact_c = IPriceImpactV1::new(price_impact, provider);
+    let (max_swap_fee, liq_fee, taker, bound) = tokio::try_join!(
+        async { fees_c.maxSwapFee().call().block(block).await },
+        async { fees_c.liqFee().call().block(block).await },
+        async { ratios_c.takerMarginRatios().call().block(block).await },
+        async { impact_c.priceImpactBound().call().block(block).await },
+    )
+    .map_err(|e| {
+        format!(
+            "Failed to read the liquidation rule inputs (Fees {fees}, MarginRatios \
+             {margin_ratios}, PriceImpact {price_impact}): {e}"
+        )
+    })?;
+    Ok(LiquidationInputs {
+        taker_liq: taker.liq.to::<u32>(),
+        price_impact_bound: bound,
+        max_swap_fee,
+        liq_fee: liq_fee.to::<u32>(),
+    })
 }
 
 /// Taker leverage in hundredths (500 = 5x) for a taker init margin ratio (1e6 scale),
@@ -145,9 +281,28 @@ pub fn check_fees_module(
     module_owner: Address,
     required_owner: Option<Address>,
 ) -> Result<(), String> {
+    check_module_owner("Fees", module, module_owner, required_owner)
+}
+
+/// The same rule for a requested PriceImpact module: its owner can widen the price window
+/// of every market on it.
+pub fn check_price_impact_module(
+    module: Address,
+    module_owner: Address,
+    required_owner: Option<Address>,
+) -> Result<(), String> {
+    check_module_owner("PriceImpact", module, module_owner, required_owner)
+}
+
+fn check_module_owner(
+    kind: &str,
+    module: Address,
+    module_owner: Address,
+    required_owner: Option<Address>,
+) -> Result<(), String> {
     match required_owner {
         Some(required) if module_owner != required => Err(format!(
-            "Fees module {module} is owned by {module_owner}, not the Safe {required}"
+            "{kind} module {module} is owned by {module_owner}, not the Safe {required}"
         )),
         _ => Ok(()),
     }
@@ -178,6 +333,24 @@ pub struct FeeTier {
     pub lp_target_fee: u32,
     pub lp_volatility_scaler: u32,
     pub lp_max_fee_multiplier: u32,
+    /// `maxSwapFee()`: cFee + insFee + the largest LP fee, without the protocol fee.
+    pub max_swap_fee: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct PriceImpactTier {
+    pub module: Address,
+    pub owner: Address,
+    /// `priceImpactBound()`, WAD-scaled (0.02e18 = 2%).
+    pub bound: U256,
+}
+
+impl PriceImpactTier {
+    /// The bound on the 1e6 scale the other tiers use (20000 = 2%), rounded to nearest.
+    pub fn bound_e6(&self) -> u64 {
+        let e12 = U256::from(WAD / E6);
+        (self.bound.saturating_add(e12 / U256::from(2)) / e12).saturating_to::<u64>()
+    }
 }
 
 pub async fn read_margin_tier<P: Provider>(
@@ -209,11 +382,12 @@ pub async fn read_margin_tier<P: Provider>(
 
 pub async fn read_fee_tier<P: Provider>(provider: &P, module: Address) -> Result<FeeTier, String> {
     let c = IFeesV1::new(module, provider);
-    let (creator_fee, insurance_fee, liquidation_fee, lp, owner) = tokio::try_join!(
+    let (creator_fee, insurance_fee, liquidation_fee, lp, max_swap_fee, owner) = tokio::try_join!(
         async { c.cFee().call().await },
         async { c.insFee().call().await },
         async { c.liqFee().call().await },
         async { c.lpFeeConfig().call().await },
+        async { c.maxSwapFee().call().await },
         async { c.owner().call().await },
     )
     .map_err(|e| format!("Failed to read Fees module {module}: {e}"))?;
@@ -227,6 +401,23 @@ pub async fn read_fee_tier<P: Provider>(provider: &P, module: Address) -> Result
         lp_target_fee: lp.targetFee.to::<u32>(),
         lp_volatility_scaler: lp.volatilityScaler.to::<u32>(),
         lp_max_fee_multiplier: lp.maxFeeMultiplier.to::<u32>(),
+        max_swap_fee: max_swap_fee.saturating_to::<u64>(),
+    })
+}
+
+pub async fn read_price_impact_tier<P: Provider>(
+    provider: &P,
+    module: Address,
+) -> Result<PriceImpactTier, String> {
+    let c = IPriceImpactV1::new(module, provider);
+    let (bound, owner) = tokio::try_join!(async { c.priceImpactBound().call().await }, async {
+        c.owner().call().await
+    },)
+    .map_err(|e| format!("Failed to read PriceImpact module {module}: {e}"))?;
+    Ok(PriceImpactTier {
+        module,
+        owner,
+        bound,
     })
 }
 

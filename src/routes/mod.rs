@@ -286,13 +286,23 @@ mod root_sol_interfaces {
     }
 
     // Fees module at perpcity-contracts v1.0.0. Fees are scaled by 1e6 (2500 = 0.25%).
-    // A flat LP fee tier has startFee == targetFee.
+    // A flat LP fee tier has startFee == targetFee. maxSwapFee is cFee + insFee + the
+    // largest LP fee (startFee x maxFeeMultiplier), without the protocol fee.
     #[sol(rpc)]
     interface IFeesV1 {
         function cFee() external view returns (uint24);
         function insFee() external view returns (uint24);
         function liqFee() external view returns (uint24);
         function lpFeeConfig() external view returns (uint24 startFee, uint24 targetFee, uint128 liquidityDecay, uint24 volatilityScaler, uint24 maxFeeMultiplier);
+        function maxSwapFee() external view returns (uint256 rateE6);
+        function owner() external view returns (address);
+    }
+
+    // PriceImpact module at perpcity-contracts v1.0.0. Swaps execute within mark x (1 +/-
+    // priceImpactBound); the bound is WAD-scaled (0.02e18 = 2%).
+    #[sol(rpc)]
+    interface IPriceImpactV1 {
+        function priceImpactBound() external view returns (uint256);
         function owner() external view returns (address);
     }
 
@@ -361,8 +371,8 @@ mod root_sol_interfaces {
 pub use root_sol_interfaces::{
     IBeacon, IBeaconRegistry, IBeaconV1, ICallerBound, ICompositeBeacon, IERC20, IEcdsaVerifier,
     IEcdsaVerifierFactory, IEcdsaVerifierV1, IFeesV1, IIdentityFactory, IMarginRatiosV1,
-    IMulticall3, IPerp, IPerpFactory, IPerpFactoryV1, IPerpGuardHookV1, IPerpV1, ITestnetUSDC,
-    IWeightedSumCompositeFactory,
+    IMulticall3, IPerp, IPerpFactory, IPerpFactoryV1, IPerpGuardHookV1, IPerpV1, IPriceImpactV1,
+    ITestnetUSDC, IWeightedSumCompositeFactory,
 };
 
 // Separate module for LBCGBMFactory to allow clippy::too_many_arguments on generated code

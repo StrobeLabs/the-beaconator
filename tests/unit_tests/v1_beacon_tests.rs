@@ -14,9 +14,118 @@ use the_beaconator::services::perp::v1::{
     resolve_margin_ratios_module, validate_params,
 };
 use the_beaconator::services::perp::v1_modules::{
-    candidates, check_fees_module, leverage_hundredths, leverage_label, parse_leverage,
-    pick_by_leverage,
+    LiquidationInputs, MAX_PROTOCOL_FEE_E6, PriceImpactTier, candidates, check_fees_module,
+    check_liquidation_rule, check_price_impact_module, leverage_hundredths, leverage_label,
+    min_taker_liq_ratio, parse_leverage, pick_by_leverage, resolve_price_impact_module,
 };
+
+/// `pct` percent as a WAD-scaled priceImpactBound.
+fn bound_pct(pct: u64) -> U256 {
+    U256::from(pct) * U256::from(10_000_000_000_000_000_u64)
+}
+
+#[test]
+fn unit_tests_v1_price_impact_module_is_default_or_allowlisted() {
+    let default = Address::repeat_byte(0xb0);
+    let four = Address::repeat_byte(0xb4);
+    let typo = Address::repeat_byte(0x66);
+
+    assert_eq!(
+        resolve_price_impact_module(default, &[four], None),
+        Ok(default)
+    );
+    assert_eq!(
+        resolve_price_impact_module(default, &[four], Some(default)),
+        Ok(default)
+    );
+    assert_eq!(
+        resolve_price_impact_module(default, &[four], Some(four)),
+        Ok(four)
+    );
+    let err = resolve_price_impact_module(default, &[four], Some(typo)).unwrap_err();
+    assert!(err.contains("V1_PRICE_IMPACT_ALLOWED"), "{err}");
+    assert!(resolve_price_impact_module(default, &[], Some(four)).is_err());
+
+    let safe = Address::repeat_byte(0x5a);
+    let other = Address::repeat_byte(0x99);
+    assert!(check_price_impact_module(four, safe, Some(safe)).is_ok());
+    assert!(check_price_impact_module(four, other, None).is_ok());
+    let err = check_price_impact_module(four, other, Some(safe)).unwrap_err();
+    assert!(err.contains("PriceImpact module"), "{err}");
+}
+
+#[test]
+fn unit_tests_v1_price_impact_bound_e6() {
+    let tier = |bound| PriceImpactTier {
+        module: Address::ZERO,
+        owner: Address::ZERO,
+        bound,
+    };
+    assert_eq!(tier(bound_pct(2)).bound_e6(), 20_000);
+    assert_eq!(
+        tier(U256::from(15_000_000_000_000_000_u64)).bound_e6(),
+        15_000
+    );
+    assert_eq!(tier(U256::ZERO).bound_e6(), 0);
+}
+
+/// The mainnet default set: δ 2%, maxSwapFee 0.86% + 1% protocol, liqFee 0.5%:
+/// 2 + 1.86 × 1.02 + 0.5 = 4.3972%, 43972 on the 1e6 scale. One wei more of δ rounds up.
+#[test]
+fn unit_tests_v1_liquidation_rule_minimum_matches_the_formula() {
+    assert_eq!(
+        min_taker_liq_ratio(bound_pct(2), U256::from(8_600), 5_000),
+        U256::from(43_972)
+    );
+    assert_eq!(
+        min_taker_liq_ratio(bound_pct(2) + U256::from(1), U256::from(8_600), 5_000),
+        U256::from(43_973)
+    );
+    // No window and no fees: only the protocol-fee cap.
+    assert_eq!(
+        min_taker_liq_ratio(U256::ZERO, U256::ZERO, 0),
+        U256::from(MAX_PROTOCOL_FEE_E6)
+    );
+    // An exact result is not rounded up: δ 1%, fees 0 + 1% protocol, liq 0:
+    // 1 + 1 × 1.01 = 2.01%.
+    assert_eq!(
+        min_taker_liq_ratio(bound_pct(1), U256::ZERO, 0),
+        U256::from(20_100)
+    );
+    // Absurd module values saturate and fail the rule instead of overflowing.
+    assert!(check_liquidation_rule(u32::MAX, U256::MAX, U256::MAX, u32::MAX).is_err());
+}
+
+#[test]
+fn unit_tests_v1_liquidation_rule_edges() {
+    // Exactly at the minimum passes; one below fails.
+    let min = 20_100_u32;
+    assert!(check_liquidation_rule(min, bound_pct(1), U256::ZERO, 0).is_ok());
+    let err = check_liquidation_rule(min - 1, bound_pct(1), U256::ZERO, 0).unwrap_err();
+    assert!(err.contains("below 20100"), "{err}");
+    // A minimum just above an integer needs the next one.
+    let over = bound_pct(2) + U256::from(1);
+    assert!(check_liquidation_rule(43_973, over, U256::from(8_600), 5_000).is_ok());
+    assert!(check_liquidation_rule(43_972, over, U256::from(8_600), 5_000).is_err());
+    assert!(check_liquidation_rule(43_972, bound_pct(2), U256::from(8_600), 5_000).is_ok());
+}
+
+/// Live mainnet values (2026-12-22): every leverage tier passes at the 2% window; the 10x
+/// tier (liq 7%) fails at a 6% window with the default fees, the 5x tier (liq 14%) passes.
+#[test]
+fn unit_tests_v1_liquidation_rule_on_mainnet_tiers() {
+    let inputs = |taker_liq, pct| LiquidationInputs {
+        taker_liq,
+        price_impact_bound: bound_pct(pct),
+        max_swap_fee: U256::from(8_600),
+        liq_fee: 5_000,
+    };
+    assert!(inputs(70_000, 2).check().is_ok());
+    assert!(inputs(70_000, 4).check().is_ok());
+    assert!(inputs(70_000, 6).check().is_err());
+    assert!(inputs(140_000, 6).check().is_ok());
+    assert!(inputs(140_000, 8).check().is_ok());
+}
 
 fn word(v: u64) -> [u8; 32] {
     U256::from(v).to_be_bytes::<32>()
