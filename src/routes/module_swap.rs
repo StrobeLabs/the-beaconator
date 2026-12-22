@@ -206,16 +206,32 @@ pub fn execution_outcome(receipt: Option<(bool, &[Log])>, safe: Address) -> Resu
     }
 }
 
-fn parse_address(field: &str, value: &str) -> Result<Address, Status> {
-    value.parse().map_err(|_| {
-        tracing::warn!("v1_swap_modules: invalid {field} '{value}'");
-        Status::BadRequest
-    })
+/// A refused swap: the status code and the repo's JSON error body, as the wallet routes
+/// return it: `{"success": false, "data": null, "message": "<reason>"}`. `data` is always
+/// null, so the body carries no `SwapModulesResponse` (and the error stays small).
+pub type SwapRefusal = (Status, Json<ApiResponse<()>>);
+
+fn parse_address(field: &str, value: &str) -> Result<Address, SwapRefusal> {
+    value
+        .parse()
+        .map_err(|_| refuse(Status::BadRequest, format!("invalid {field} '{value}'")))
 }
 
-fn refuse(status: Status, reason: String) -> Status {
+fn refuse(status: Status, reason: String) -> SwapRefusal {
     tracing::warn!("v1_swap_modules: {reason}");
-    status
+    (
+        status,
+        Json(ApiResponse {
+            success: false,
+            data: None,
+            message: reason,
+        }),
+    )
+}
+
+/// A failed chain or Safe Transaction Service read.
+fn read_failed(what: &str, e: impl std::fmt::Display) -> SwapRefusal {
+    refuse(Status::BadGateway, format!("reading {what} failed: {e}"))
 }
 
 /// Plan a v1 module swap, or carry out the previewed one.
@@ -223,13 +239,16 @@ fn refuse(status: Status, reason: String) -> Status {
 /// Without `execute`, verifies the swap and returns the Safe transaction it needs (`nonce`,
 /// `proposal_hash`). With `execute`, `nonce` and `expected_hash` must match that plan; the
 /// swap is simulated as the Safe, then executed (`mode` `execute`) or proposed (`propose`).
+///
+/// A refusal returns its status code with `{"success": false, "data": null, "message":
+/// "<reason>"}`.
 #[openapi(tag = "Perpetual")]
 #[post("/v1_swap_modules", data = "<request>")]
 pub async fn swap_v1_modules(
     request: Json<SwapModulesRequest>,
     _token: ApiToken,
     state: &State<AppState>,
-) -> Result<Json<ApiResponse<SwapModulesResponse>>, Status> {
+) -> Result<Json<ApiResponse<SwapModulesResponse>>, SwapRefusal> {
     let perp = parse_address("perp_address", &request.perp_address)?;
     let fees = request
         .fees_module
@@ -265,19 +284,24 @@ pub async fn swap_v1_modules(
     let prefix = match state.provider.chain_id {
         42161 => "arb1",
         421614 => "arb-sep",
-        _ => return Err(Status::ServiceUnavailable),
+        other => {
+            return Err(refuse(
+                Status::ServiceUnavailable,
+                format!("chain {other} has no Safe app; module swaps run on 42161 or 421614"),
+            ));
+        }
     };
     let provider = &state.provider.read_provider;
     let block = provider
         .get_block_by_number(alloy::eips::BlockNumberOrTag::Latest)
         .await
-        .map_err(|_| Status::BadGateway)?
-        .ok_or(Status::BadGateway)?;
+        .map_err(|e| read_failed("the latest block", e))?
+        .ok_or_else(|| read_failed("the latest block", "no block returned"))?;
     let block_id = alloy::eips::BlockId::from(block.header.number);
 
     match perp_factory_of(&state.contracts, provider, perp, Some(block_id))
         .await
-        .map_err(|_| Status::BadGateway)?
+        .map_err(|e| read_failed("the perp's factory", e))?
     {
         Some(factory) if state.contracts.is_v1_factory(factory) => {}
         _ => {
@@ -322,7 +346,7 @@ pub async fn swap_v1_modules(
         .call()
         .block(block_id)
         .await
-        .map_err(|_| Status::BadGateway)?;
+        .map_err(|e| read_failed("the perp's modules", e))?;
     let new_fees = fees.filter(|m| *m != installed.fees);
     let new_ratios = ratios.filter(|m| *m != installed.marginRatios);
     let new_impact = price_impact.filter(|m| *m != installed.priceImpact);
@@ -351,7 +375,7 @@ pub async fn swap_v1_modules(
         .call()
         .block(block_id)
         .await
-        .map_err(|_| Status::BadGateway)?;
+        .map_err(|e| read_failed("the perp's governor", e))?;
     if governor != safe.address {
         return Err(refuse(
             Status::Conflict,
@@ -372,7 +396,7 @@ pub async fn swap_v1_modules(
             .call()
             .block(block_id)
             .await
-            .map_err(|_| Status::BadGateway)?
+            .map_err(|e| read_failed("abdicated", e))?
         {
             return Err(refuse(
                 Status::Conflict,
@@ -388,7 +412,7 @@ pub async fn swap_v1_modules(
             .get_code_at(MULTI_SEND_CALL_ONLY)
             .block_id(block_id)
             .await
-            .map_err(|_| Status::BadGateway)?;
+            .map_err(|e| read_failed("MultiSendCallOnly code", e))?;
         if code.is_empty() {
             return Err(refuse(
                 Status::Conflict,
@@ -419,21 +443,21 @@ pub async fn swap_v1_modules(
         .call()
         .block(block_id)
         .await
-        .map_err(|_| Status::BadGateway)?;
+        .map_err(|e| read_failed("the Safe threshold", e))?;
     let owners = owner
         .getOwners()
         .call()
         .block(block_id)
         .await
-        .map_err(|_| Status::BadGateway)?;
+        .map_err(|e| read_failed("the Safe owners", e))?;
     let safe_nonce: u64 = owner
         .nonce()
         .call()
         .block(block_id)
         .await
-        .map_err(|_| Status::BadGateway)?
+        .map_err(|e| read_failed("the Safe nonce", e))?
         .try_into()
-        .map_err(|_| Status::Conflict)?;
+        .map_err(|_| refuse(Status::Conflict, "the Safe nonce does not fit u64".into()))?;
     let mode = swap_mode(threshold, &owners, state.wallets.signer.address());
     let service = || {
         safe.tx_service_url
@@ -453,7 +477,7 @@ pub async fn swap_v1_modules(
         _ => service()?
             .get_nonce(safe.address)
             .await
-            .map_err(|_| Status::BadGateway)?,
+            .map_err(|e| read_failed("the Safe service nonce", e))?,
     };
     if nonce < safe_nonce {
         return Err(refuse(
@@ -530,7 +554,9 @@ pub async fn swap_v1_modules(
     .map_err(|e| refuse(Status::Conflict, format!("{perp}: simulation failed: {e}")))?;
 
     if mode == "execute" {
-        let (tx_hash, executed) = execute(state, safe.address, safe_call, hash).await?;
+        let (tx_hash, executed) = execute_with_reason(state, safe.address, safe_call, hash)
+            .await
+            .map_err(|(status, reason)| refuse(status, reason))?;
         response.tx_hash = Some(format!("{tx_hash:#x}"));
         response.executed = executed;
     } else {
@@ -538,7 +564,7 @@ pub async fn swap_v1_modules(
         if !service
             .proposal_exists(hash)
             .await
-            .map_err(|_| Status::BadGateway)?
+            .map_err(|e| read_failed("the Safe service proposals", e))?
         {
             service
                 .propose_transaction(
@@ -571,22 +597,37 @@ pub(crate) async fn execute(
     call: SafeCall<'_>,
     hash: B256,
 ) -> Result<(B256, bool), Status> {
+    execute_with_reason(state, safe, call, hash)
+        .await
+        .map_err(|(status, reason)| {
+            tracing::warn!("execTransaction: {reason}");
+            status
+        })
+}
+
+/// `execute`, with the reason of a failure.
+async fn execute_with_reason(
+    state: &AppState,
+    safe: Address,
+    call: SafeCall<'_>,
+    hash: B256,
+) -> Result<(B256, bool), (Status, String)> {
     let signature = state
         .wallets
         .signer
         .sign_hash(&hash)
         .await
-        .map_err(|e| refuse(Status::InternalServerError, format!("signing failed: {e}")))?;
+        .map_err(|e| (Status::InternalServerError, format!("signing failed: {e}")))?;
     let signatures = Bytes::from(exec_signature(&signature));
     let wallet = state
         .wallets
         .manager
         .acquire_any_wallet()
         .await
-        .map_err(|e| refuse(Status::ServiceUnavailable, format!("no pool wallet: {e}")))?;
+        .map_err(|e| (Status::ServiceUnavailable, format!("no pool wallet: {e}")))?;
     let provider = wallet
         .build_provider(&state.provider.rpc_url)
-        .map_err(|e| refuse(Status::InternalServerError, e))?;
+        .map_err(|e| (Status::InternalServerError, e))?;
     let contract = SafeOwners::new(safe, &provider);
     let data = Bytes::copy_from_slice(call.data);
     let pending = send_with_nonce_retry("execTransaction", || {
@@ -611,7 +652,7 @@ pub(crate) async fn execute(
         })
     })
     .await
-    .map_err(|e| refuse(Status::BadGateway, e))?;
+    .map_err(|e| (Status::BadGateway, e))?;
     let tx_hash = *pending.tx_hash();
     let receipt = match timeout(Duration::from_secs(60), pending.get_receipt()).await {
         Ok(Ok(receipt)) => Some(receipt),
@@ -634,7 +675,7 @@ pub(crate) async fn execute(
     });
     let status = receipt.as_ref().map(|receipt| receipt.status());
     let executed = execution_outcome(status.zip(logs.as_deref()), safe)
-        .map_err(|e| refuse(Status::BadGateway, format!("{tx_hash:#x}: {e}")))?;
+        .map_err(|e| (Status::BadGateway, format!("{tx_hash:#x}: {e}")))?;
     Ok((tx_hash, executed))
 }
 
