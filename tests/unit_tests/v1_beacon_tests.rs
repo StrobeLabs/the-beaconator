@@ -69,7 +69,8 @@ fn unit_tests_v1_price_impact_bound_e6() {
     assert_eq!(tier(U256::ZERO).bound_e6(), 0);
 }
 
-/// The mainnet default set: δ 2%, maxSwapFee 0.86% + 1% protocol, liqFee 0.5%:
+/// The configured V1_FEES_MODULE_ADDRESS on Arbitrum One (0xf077…97C2): δ 2%, maxSwapFee
+/// 0.86% + 1% protocol, liqFee 0.5%:
 /// 2 + 1.86 × 1.02 + 0.5 = 4.3972%, 43972 on the 1e6 scale. One wei more of δ rounds up.
 #[test]
 fn unit_tests_v1_liquidation_rule_minimum_matches_the_formula() {
@@ -110,21 +111,31 @@ fn unit_tests_v1_liquidation_rule_edges() {
     assert!(check_liquidation_rule(43_972, bound_pct(2), U256::from(8_600), 5_000).is_ok());
 }
 
-/// Live mainnet values (2026-12-22): every leverage tier passes at the 2% window; the 10x
-/// tier (liq 7%) fails at a 6% window with the default fees, the 5x tier (liq 14%) passes.
+/// Live Arbitrum One values (2026-12-22): the Fees module every live perp uses
+/// (0x87B7…c15c: maxSwapFee 5100, liqFee 10000) and the 10x, 5x and 3x taker liq ratios
+/// (7%, 14%, 23.3334%). The largest window each passes is (liq − 1.51% − 1%) / 1.0151:
+/// 4.42%, 11.31% and 20.51%.
 #[test]
 fn unit_tests_v1_liquidation_rule_on_mainnet_tiers() {
-    let inputs = |taker_liq, pct| LiquidationInputs {
+    let inputs = |taker_liq, basis_points: u64| LiquidationInputs {
         taker_liq,
-        price_impact_bound: bound_pct(pct),
-        max_swap_fee: U256::from(8_600),
-        liq_fee: 5_000,
+        price_impact_bound: U256::from(basis_points) * U256::from(100_000_000_000_000_u64),
+        max_swap_fee: U256::from(5_100),
+        liq_fee: 10_000,
     };
-    assert!(inputs(70_000, 2).check().is_ok());
-    assert!(inputs(70_000, 4).check().is_ok());
-    assert!(inputs(70_000, 6).check().is_err());
-    assert!(inputs(140_000, 6).check().is_ok());
-    assert!(inputs(140_000, 8).check().is_ok());
+    for (taker_liq, max_bp) in [(70_000, 442), (140_000, 1131), (233_334, 2051)] {
+        assert!(inputs(taker_liq, 200).check().is_ok());
+        assert!(inputs(taker_liq, max_bp).check().is_ok(), "{taker_liq}");
+        assert!(
+            inputs(taker_liq, max_bp + 1).check().is_err(),
+            "{taker_liq}"
+        );
+    }
+    // 10x at the live 2% window: 2 + 1.51 × 1.02 + 1 = 4.5402%.
+    assert_eq!(
+        min_taker_liq_ratio(bound_pct(2), U256::from(5_100), 10_000),
+        U256::from(45_402)
+    );
 }
 
 fn word(v: u64) -> [u8; 32] {
