@@ -139,7 +139,7 @@ async fn unit_tests_module_swap_route_rpc_failure_body_hides_the_url() {
     assert_eq!(status, Status::BadGateway);
     assert_eq!(json["message"], "reading the latest block failed", "{json}");
     let body = json.to_string();
-    for secret in ["SECRETRPCKEY", "127.0.0.1", "url", "SECRETSAFEURL"] {
-        assert!(!body.contains(secret), "{secret} leaked: {body}");
+    for marker in ["SECRETRPCKEY", "127.0.0.1", "url", "SECRETSAFEURL"] {
+        assert!(!body.contains(marker), "{marker} reached the body: {body}");
     }
 }
