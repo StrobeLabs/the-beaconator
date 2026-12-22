@@ -344,7 +344,7 @@ pub async fn swap_v1_modules(
     .await
     .map_err(|e| refuse(Status::BadGateway, format!("{perp}: {e}")))?;
     inputs
-        .check()
+        .check(v1.liquidation_buffer_bps)
         .map_err(|e| refuse(Status::UnprocessableEntity, format!("{perp}: {e}")))?;
     let governor = contract
         .governor()

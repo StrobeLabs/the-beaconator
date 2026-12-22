@@ -233,7 +233,7 @@ pub async fn deploy_v1_perp_for_beacon(
     // liquidation leave bad debt. Checked for every set, defaults included.
     read_liquidation_inputs(read, fees, margin_ratios, price_impact, None)
         .await?
-        .check()?;
+        .check(v1.liquidation_buffer_bps)?;
 
     let reading = beacon_v1::read_index(&*state.provider.read_provider, p.beacon).await?;
     let (VerifierKind::V1, Some(updated_at)) = (reading.kind, reading.updated_at) else {

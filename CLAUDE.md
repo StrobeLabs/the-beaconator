@@ -167,6 +167,7 @@ V1_FEES_MODULE_ADDRESS=0x...                  # and V1_FUNDING_ / V1_MARGIN_RATI
 V1_MARGIN_RATIOS_ALLOWED=0x...,0x...         # optional: other leverage-tier modules a v1 perp may name
 V1_FEES_ALLOWED=0x...,0x...                  # optional: other fee-tier modules a v1 perp may name
 V1_PRICE_IMPACT_ALLOWED=0x...,0x...          # optional: other price-window (priceImpactBound) modules
+V1_LIQUIDATION_BUFFER_BPS=150                 # optional: liquidation rule safety buffer (bps, 0 allowed)
 ```
 
 ## v1 beacon kind (cutover plan row 2c)
@@ -191,7 +192,8 @@ path selects the kind per beacon from the `index()` reply length (32 bytes = old
   defaults (10x). On Arbitrum One a requested module must be owned by SAFE_ADDRESS.
 - Liquidation rule (perpcity-contracts TRUST_ASSUMPTIONS §2.1, `check_liquidation_rule`):
   a create or a `/v1_swap_modules` swap is refused when the resulting set has taker liq
-  ratio < δ + (maxSwapFee + 1% protocol cap) × (1 + δ) + liqFee (δ = priceImpactBound).
+  ratio < δ + (maxSwapFee + 1% protocol cap) × (1 + δ) + liqFee + buffer (δ =
+  priceImpactBound; buffer = `V1_LIQUIDATION_BUFFER_BPS`, default 150 bps).
 - `GET /v1_modules`: the default and allowlisted MarginRatios, Fees and PriceImpact modules
   with their live values (leverage label, ratios, fees, LP fee config, maxSwapFee,
   priceImpactBound, owner).

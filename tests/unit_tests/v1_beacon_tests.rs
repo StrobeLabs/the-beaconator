@@ -3,6 +3,7 @@
 //! on-chain `bind` and nonce tests are in integration_tests/v1_beacon_integration_tests.rs.
 
 use alloy::primitives::{Address, B256, U256};
+use the_beaconator::parse_liquidation_buffer_bps;
 use the_beaconator::services::beacon::SkipReason;
 use the_beaconator::services::beacon::v1::{
     self, HEARTBEAT_MIN_AGE_SECS, V1Gate, VerifierKind, decode_index_return,
@@ -14,9 +15,10 @@ use the_beaconator::services::perp::v1::{
     resolve_margin_ratios_module, validate_params,
 };
 use the_beaconator::services::perp::v1_modules::{
-    LiquidationInputs, MAX_PROTOCOL_FEE_E6, PriceImpactTier, candidates, check_fees_module,
-    check_liquidation_rule, check_price_impact_module, leverage_hundredths, leverage_label,
-    min_taker_liq_ratio, parse_leverage, pick_by_leverage, resolve_price_impact_module,
+    DEFAULT_LIQUIDATION_BUFFER_BPS, LiquidationInputs, MAX_PROTOCOL_FEE_E6, PriceImpactTier,
+    candidates, check_fees_module, check_liquidation_rule, check_price_impact_module,
+    leverage_hundredths, leverage_label, min_taker_liq_ratio, parse_leverage, pick_by_leverage,
+    resolve_price_impact_module,
 };
 
 /// `pct` percent as a WAD-scaled priceImpactBound.
@@ -70,72 +72,138 @@ fn unit_tests_v1_price_impact_bound_e6() {
 }
 
 /// The configured V1_FEES_MODULE_ADDRESS on Arbitrum One (0xf077…97C2): δ 2%, maxSwapFee
-/// 0.86% + 1% protocol, liqFee 0.5%:
+/// 0.86% + 1% protocol, liqFee 0.5%, no buffer:
 /// 2 + 1.86 × 1.02 + 0.5 = 4.3972%, 43972 on the 1e6 scale. One wei more of δ rounds up.
 #[test]
 fn unit_tests_v1_liquidation_rule_minimum_matches_the_formula() {
     assert_eq!(
-        min_taker_liq_ratio(bound_pct(2), U256::from(8_600), 5_000),
+        min_taker_liq_ratio(bound_pct(2), U256::from(8_600), 5_000, 0),
         U256::from(43_972)
     );
     assert_eq!(
-        min_taker_liq_ratio(bound_pct(2) + U256::from(1), U256::from(8_600), 5_000),
+        min_taker_liq_ratio(bound_pct(2) + U256::from(1), U256::from(8_600), 5_000, 0),
         U256::from(43_973)
     );
-    // No window and no fees: only the protocol-fee cap.
+    // The buffer adds its basis points x100 on the 1e6 scale.
     assert_eq!(
-        min_taker_liq_ratio(U256::ZERO, U256::ZERO, 0),
+        min_taker_liq_ratio(bound_pct(2), U256::from(8_600), 5_000, 150),
+        U256::from(58_972)
+    );
+    // No window and no fees: only the protocol-fee cap (and the buffer).
+    assert_eq!(
+        min_taker_liq_ratio(U256::ZERO, U256::ZERO, 0, 0),
         U256::from(MAX_PROTOCOL_FEE_E6)
+    );
+    assert_eq!(
+        min_taker_liq_ratio(U256::ZERO, U256::ZERO, 0, DEFAULT_LIQUIDATION_BUFFER_BPS),
+        U256::from(MAX_PROTOCOL_FEE_E6 + 15_000)
     );
     // An exact result is not rounded up: δ 1%, fees 0 + 1% protocol, liq 0:
     // 1 + 1 × 1.01 = 2.01%.
     assert_eq!(
-        min_taker_liq_ratio(bound_pct(1), U256::ZERO, 0),
+        min_taker_liq_ratio(bound_pct(1), U256::ZERO, 0, 0),
         U256::from(20_100)
     );
     // Absurd module values saturate and fail the rule instead of overflowing.
-    assert!(check_liquidation_rule(u32::MAX, U256::MAX, U256::MAX, u32::MAX).is_err());
+    assert!(check_liquidation_rule(u32::MAX, U256::MAX, U256::MAX, u32::MAX, u32::MAX).is_err());
 }
 
 #[test]
 fn unit_tests_v1_liquidation_rule_edges() {
     // Exactly at the minimum passes; one below fails.
     let min = 20_100_u32;
-    assert!(check_liquidation_rule(min, bound_pct(1), U256::ZERO, 0).is_ok());
-    let err = check_liquidation_rule(min - 1, bound_pct(1), U256::ZERO, 0).unwrap_err();
-    assert!(err.contains("below 20100"), "{err}");
+    assert!(check_liquidation_rule(min, bound_pct(1), U256::ZERO, 0, 0).is_ok());
+    assert!(check_liquidation_rule(min - 1, bound_pct(1), U256::ZERO, 0, 0).is_err());
     // A minimum just above an integer needs the next one.
     let over = bound_pct(2) + U256::from(1);
-    assert!(check_liquidation_rule(43_973, over, U256::from(8_600), 5_000).is_ok());
-    assert!(check_liquidation_rule(43_972, over, U256::from(8_600), 5_000).is_err());
-    assert!(check_liquidation_rule(43_972, bound_pct(2), U256::from(8_600), 5_000).is_ok());
+    assert!(check_liquidation_rule(43_973, over, U256::from(8_600), 5_000, 0).is_ok());
+    assert!(check_liquidation_rule(43_972, over, U256::from(8_600), 5_000, 0).is_err());
+    assert!(check_liquidation_rule(43_972, bound_pct(2), U256::from(8_600), 5_000, 0).is_ok());
+}
+
+/// The refusal names the required and the actual ratio and the buffer.
+#[test]
+fn unit_tests_v1_liquidation_rule_refusal_message() {
+    let err =
+        check_liquidation_rule(70_000, bound_pct(4), U256::from(5_100), 10_000, 150).unwrap_err();
+    // 4 + 1.51 × 1.04 + 1 + 1.5 = 8.0704%.
+    assert!(
+        err.contains("required taker liquidation ratio 80704"),
+        "{err}"
+    );
+    assert!(err.contains("actual 70000"), "{err}");
+    assert!(err.contains("buffer 150 bps"), "{err}");
 }
 
 /// Live Arbitrum One values (2026-12-22): the Fees module every live perp uses
 /// (0x87B7…c15c: maxSwapFee 5100, liqFee 10000) and the 10x, 5x and 3x taker liq ratios
-/// (7%, 14%, 23.3334%). The largest window each passes is (liq − 1.51% − 1%) / 1.0151:
-/// 4.42%, 11.31% and 20.51%.
-#[test]
-fn unit_tests_v1_liquidation_rule_on_mainnet_tiers() {
-    let inputs = |taker_liq, basis_points: u64| LiquidationInputs {
+/// (7%, 14%, 23.3334%) at a window of `basis_points`.
+fn live_inputs(taker_liq: u32, basis_points: u64) -> LiquidationInputs {
+    LiquidationInputs {
         taker_liq,
         price_impact_bound: U256::from(basis_points) * U256::from(100_000_000_000_000_u64),
         max_swap_fee: U256::from(5_100),
         liq_fee: 10_000,
-    };
+    }
+}
+
+/// Without a buffer the largest window is (liq − 1.51% − 1%) / 1.0151: 4.42%, 11.31% and
+/// 20.51%.
+#[test]
+fn unit_tests_v1_liquidation_rule_on_mainnet_tiers_without_buffer() {
     for (taker_liq, max_bp) in [(70_000, 442), (140_000, 1131), (233_334, 2051)] {
-        assert!(inputs(taker_liq, 200).check().is_ok());
-        assert!(inputs(taker_liq, max_bp).check().is_ok(), "{taker_liq}");
+        assert!(live_inputs(taker_liq, 200).check(0).is_ok());
         assert!(
-            inputs(taker_liq, max_bp + 1).check().is_err(),
+            live_inputs(taker_liq, max_bp).check(0).is_ok(),
+            "{taker_liq}"
+        );
+        assert!(
+            live_inputs(taker_liq, max_bp + 1).check(0).is_err(),
             "{taker_liq}"
         );
     }
     // 10x at the live 2% window: 2 + 1.51 × 1.02 + 1 = 4.5402%.
     assert_eq!(
-        min_taker_liq_ratio(bound_pct(2), U256::from(5_100), 10_000),
+        min_taker_liq_ratio(bound_pct(2), U256::from(5_100), 10_000, 0),
         U256::from(45_402)
     );
+}
+
+/// With the default 1.5% buffer the largest window is (liq − 1.51% − 1% − 1.5%) / 1.0151:
+/// 10x 2.9455%, 5x 9.8414%, 3x 19.0359%. 10x therefore fails at 3% (needs 7.0553%).
+#[test]
+fn unit_tests_v1_liquidation_rule_on_mainnet_tiers_with_default_buffer() {
+    let buffer = DEFAULT_LIQUIDATION_BUFFER_BPS;
+    assert_eq!(buffer, 150);
+    for (taker_liq, max_bp) in [(70_000, 294), (140_000, 984), (233_334, 1903)] {
+        assert!(live_inputs(taker_liq, 200).check(buffer).is_ok());
+        assert!(
+            live_inputs(taker_liq, max_bp).check(buffer).is_ok(),
+            "{taker_liq}"
+        );
+        assert!(
+            live_inputs(taker_liq, max_bp + 1).check(buffer).is_err(),
+            "{taker_liq}"
+        );
+    }
+    assert!(live_inputs(70_000, 300).check(buffer).is_err());
+    assert!(live_inputs(70_000, 400).check(buffer).is_err());
+    assert_eq!(
+        min_taker_liq_ratio(bound_pct(3), U256::from(5_100), 10_000, buffer),
+        U256::from(70_553)
+    );
+}
+
+#[test]
+fn unit_tests_v1_liquidation_buffer_env_parses() {
+    assert_eq!(parse_liquidation_buffer_bps(None), Ok(150));
+    assert_eq!(parse_liquidation_buffer_bps(Some("  ")), Ok(150));
+    assert_eq!(parse_liquidation_buffer_bps(Some("0")), Ok(0));
+    assert_eq!(parse_liquidation_buffer_bps(Some(" 200 ")), Ok(200));
+    assert_eq!(parse_liquidation_buffer_bps(Some("10000")), Ok(10_000));
+    assert!(parse_liquidation_buffer_bps(Some("10001")).is_err());
+    assert!(parse_liquidation_buffer_bps(Some("-1")).is_err());
+    assert!(parse_liquidation_buffer_bps(Some("1.5")).is_err());
 }
 
 fn word(v: u64) -> [u8; 32] {

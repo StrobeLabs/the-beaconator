@@ -380,6 +380,10 @@ pub struct V1Contracts {
     /// `V1_PRICE_IMPACT_ALLOWED`, comma-separated), for markets with a different price
     /// window (`priceImpactBound`). `price_impact_module` is always allowed.
     pub price_impact_allowed: Vec<Address>,
+    /// Safety buffer of the liquidation rule, in basis points (env
+    /// `V1_LIQUIDATION_BUFFER_BPS`, default 150 = 1.5%, 0 allowed): a create or a module swap
+    /// needs taker liq ratio >= δ + (maxSwapFee + 1%) × (1 + δ) + liqFee + buffer.
+    pub liquidation_buffer_bps: u32,
 }
 
 #[derive(Clone)]

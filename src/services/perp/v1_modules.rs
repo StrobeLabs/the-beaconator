@@ -23,6 +23,10 @@ const WAD: u64 = 1_000_000_000_000_000_000;
 /// protocol fee out; the liquidation rule budgets for its cap (TRUST_ASSUMPTIONS §2.4).
 pub const MAX_PROTOCOL_FEE_E6: u64 = 10_000;
 
+/// The liquidation rule's safety buffer when `V1_LIQUIDATION_BUFFER_BPS` is unset: 150 basis
+/// points (1.5%, TRUST_ASSUMPTIONS §2.1's example).
+pub const DEFAULT_LIQUIDATION_BUFFER_BPS: u32 = 150;
+
 /// The default module first, then each allowlisted module once.
 pub fn candidates(default: Address, allowed: &[Address]) -> Vec<Address> {
     let mut out = vec![default];
@@ -97,18 +101,20 @@ pub fn resolve_price_impact_module(
 }
 
 /// Smallest taker liquidation margin ratio (1e6 scale, rounded up) the liquidation rule
-/// allows (perpcity-contracts TRUST_ASSUMPTIONS §2.1, without its off-chain safety buffer):
+/// allows (perpcity-contracts TRUST_ASSUMPTIONS §2.1):
 ///
-/// `takerLiq >= δ + maxSwapFee × (1 + δ) + liqFee`
+/// `takerLiq >= δ + maxSwapFee × (1 + δ) + liqFee + buffer`
 ///
 /// `δ` is `PriceImpact.priceImpactBound()` (WAD, 1e18 = 100%), `maxSwapFee` is
 /// `Fees.maxSwapFee()` plus the 1% protocol-fee cap (§2.4) and `liqFee` is `Fees.liqFee()`,
-/// both 1e6. Exact integer arithmetic in WAD²; saturates rather than overflow on absurd
-/// module values, which then fail the rule.
+/// both 1e6; `buffer` is `V1_LIQUIDATION_BUFFER_BPS` in basis points. Exact integer
+/// arithmetic in WAD²; saturates rather than overflow on absurd module values, which then
+/// fail the rule.
 pub fn min_taker_liq_ratio(
     price_impact_bound_wad: U256,
     max_swap_fee_e6: U256,
     liq_fee_e6: u32,
+    buffer_bps: u32,
 ) -> U256 {
     let wad = U256::from(WAD);
     let e12 = U256::from(WAD / E6);
@@ -116,14 +122,12 @@ pub fn min_taker_liq_ratio(
     let swap_wad = max_swap_fee_e6
         .saturating_add(U256::from(MAX_PROTOCOL_FEE_E6))
         .saturating_mul(e12);
+    // Basis points to 1e6: x100.
+    let fixed_e6 = U256::from(liq_fee_e6).saturating_add(U256::from(buffer_bps) * U256::from(100));
     let total = delta
         .saturating_mul(wad)
         .saturating_add(swap_wad.saturating_mul(wad.saturating_add(delta)))
-        .saturating_add(
-            U256::from(liq_fee_e6)
-                .saturating_mul(e12)
-                .saturating_mul(wad),
-        );
+        .saturating_add(fixed_e6.saturating_mul(e12).saturating_mul(wad));
     let unit = wad * e12;
     let quotient = total / unit;
     if total % unit == U256::ZERO {
@@ -135,22 +139,28 @@ pub fn min_taker_liq_ratio(
 
 /// Refuses a module set whose taker liquidation ratio is below `min_taker_liq_ratio`: a
 /// liquidation could then close at the adverse edge of the price window, pay the largest
-/// swap fee and the liquidation fee, and leave bad debt.
+/// swap fee and the liquidation fee, and leave less than `buffer_bps` of equity.
 pub fn check_liquidation_rule(
     taker_liq_e6: u32,
     price_impact_bound_wad: U256,
     max_swap_fee_e6: U256,
     liq_fee_e6: u32,
+    buffer_bps: u32,
 ) -> Result<(), String> {
-    let min = min_taker_liq_ratio(price_impact_bound_wad, max_swap_fee_e6, liq_fee_e6);
+    let min = min_taker_liq_ratio(
+        price_impact_bound_wad,
+        max_swap_fee_e6,
+        liq_fee_e6,
+        buffer_bps,
+    );
     if U256::from(taker_liq_e6) >= min {
         return Ok(());
     }
     Err(format!(
-        "taker liquidation ratio {taker_liq_e6} (1e6 scale) is below {min}, the liquidation \
-         rule's minimum: priceImpactBound {price_impact_bound_wad} (1e18) + (maxSwapFee \
-         {max_swap_fee_e6} + {MAX_PROTOCOL_FEE_E6} protocol cap) x (1 + bound) + liqFee \
-         {liq_fee_e6} (1e6)"
+        "liquidation rule: required taker liquidation ratio {min}, actual {taker_liq_e6} \
+         (1e6 scale), with buffer {buffer_bps} bps (V1_LIQUIDATION_BUFFER_BPS). Required = \
+         priceImpactBound {price_impact_bound_wad} (1e18) + (maxSwapFee {max_swap_fee_e6} + \
+         {MAX_PROTOCOL_FEE_E6} protocol cap) x (1 + bound) + liqFee {liq_fee_e6} + buffer"
     ))
 }
 
@@ -165,12 +175,13 @@ pub struct LiquidationInputs {
 }
 
 impl LiquidationInputs {
-    pub fn check(&self) -> Result<(), String> {
+    pub fn check(&self, buffer_bps: u32) -> Result<(), String> {
         check_liquidation_rule(
             self.taker_liq,
             self.price_impact_bound,
             self.max_swap_fee,
             self.liq_fee,
+            buffer_bps,
         )
     }
 }
