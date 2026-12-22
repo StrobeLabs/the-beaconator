@@ -279,7 +279,16 @@ mod root_sol_interfaces {
     // MarginRatios module at perpcity-contracts v1.0.0. Ratios are scaled by 1e6: a taker
     // init of 100000 (10%) is 10x leverage.
     #[sol(rpc)]
+    // A scheduled update (pending*Ratios, executableAt non-zero) can be activated by anyone
+    // once its delay has passed.
     interface IMarginRatiosV1 {
+        struct Ratios {
+            uint24 init;
+            uint24 liq;
+            uint24 backstop;
+        }
+        function pendingTakerRatios() external view returns (Ratios memory ratios, uint48 executableAt);
+        function pendingMakerRatios() external view returns (Ratios memory ratios, uint48 executableAt);
         function takerMarginRatios() external view returns (uint24 init, uint24 liq, uint24 backstop);
         function makerMarginRatios() external view returns (uint24 init, uint24 liq, uint24 backstop);
         function owner() external view returns (address);

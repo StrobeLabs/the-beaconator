@@ -17,8 +17,8 @@ use the_beaconator::services::perp::v1::{
 use the_beaconator::services::perp::v1_modules::{
     DEFAULT_LIQUIDATION_BUFFER_BPS, LiquidationInputs, MAX_PROTOCOL_FEE_E6, PriceImpactTier,
     candidates, check_fees_module, check_liquidation_rule, check_price_impact_module,
-    leverage_hundredths, leverage_label, min_taker_liq_ratio, parse_leverage, pick_by_leverage,
-    resolve_price_impact_module,
+    effective_liq_ratio, leverage_hundredths, leverage_label, min_taker_liq_ratio, parse_leverage,
+    pick_by_leverage, resolve_price_impact_module,
 };
 
 /// `pct` percent as a WAD-scaled priceImpactBound.
@@ -105,27 +105,39 @@ fn unit_tests_v1_liquidation_rule_minimum_matches_the_formula() {
         U256::from(20_100)
     );
     // Absurd module values saturate and fail the rule instead of overflowing.
-    assert!(check_liquidation_rule(u32::MAX, U256::MAX, U256::MAX, u32::MAX, u32::MAX).is_err());
+    assert!(
+        check_liquidation_rule("taker", u32::MAX, U256::MAX, U256::MAX, u32::MAX, u32::MAX)
+            .is_err()
+    );
 }
 
 #[test]
 fn unit_tests_v1_liquidation_rule_edges() {
     // Exactly at the minimum passes; one below fails.
     let min = 20_100_u32;
-    assert!(check_liquidation_rule(min, bound_pct(1), U256::ZERO, 0, 0).is_ok());
-    assert!(check_liquidation_rule(min - 1, bound_pct(1), U256::ZERO, 0, 0).is_err());
+    assert!(check_liquidation_rule("taker", min, bound_pct(1), U256::ZERO, 0, 0).is_ok());
+    assert!(check_liquidation_rule("taker", min - 1, bound_pct(1), U256::ZERO, 0, 0).is_err());
     // A minimum just above an integer needs the next one.
     let over = bound_pct(2) + U256::from(1);
-    assert!(check_liquidation_rule(43_973, over, U256::from(8_600), 5_000, 0).is_ok());
-    assert!(check_liquidation_rule(43_972, over, U256::from(8_600), 5_000, 0).is_err());
-    assert!(check_liquidation_rule(43_972, bound_pct(2), U256::from(8_600), 5_000, 0).is_ok());
+    assert!(check_liquidation_rule("taker", 43_973, over, U256::from(8_600), 5_000, 0).is_ok());
+    assert!(check_liquidation_rule("taker", 43_972, over, U256::from(8_600), 5_000, 0).is_err());
+    assert!(
+        check_liquidation_rule("taker", 43_972, bound_pct(2), U256::from(8_600), 5_000, 0).is_ok()
+    );
 }
 
 /// The refusal names the required and the actual ratio and the buffer.
 #[test]
 fn unit_tests_v1_liquidation_rule_refusal_message() {
-    let err =
-        check_liquidation_rule(70_000, bound_pct(4), U256::from(5_100), 10_000, 150).unwrap_err();
+    let err = check_liquidation_rule(
+        "taker",
+        70_000,
+        bound_pct(4),
+        U256::from(5_100),
+        10_000,
+        150,
+    )
+    .unwrap_err();
     // 4 + 1.51 × 1.04 + 1 + 1.5 = 8.0704%.
     assert!(
         err.contains("required taker liquidation ratio 80704"),
@@ -141,10 +153,36 @@ fn unit_tests_v1_liquidation_rule_refusal_message() {
 fn live_inputs(taker_liq: u32, basis_points: u64) -> LiquidationInputs {
     LiquidationInputs {
         taker_liq,
+        // Live maker liq ratio on every tier: 90%.
+        maker_liq: 900_000,
         price_impact_bound: U256::from(basis_points) * U256::from(100_000_000_000_000_u64),
         max_swap_fee: U256::from(5_100),
         liq_fee: 10_000,
     }
+}
+
+/// The maker ratio must keep the rule too: a liquidated maker's residual closes through the
+/// taker path.
+#[test]
+fn unit_tests_v1_liquidation_rule_checks_the_maker_side() {
+    let mut inputs = live_inputs(140_000, 200);
+    assert!(inputs.check(150).is_ok());
+    inputs.maker_liq = 50_000;
+    let err = inputs.check(150).unwrap_err();
+    assert!(err.contains("required maker liquidation ratio"), "{err}");
+    assert!(err.contains("actual 50000"), "{err}");
+    // The taker side is reported first when both fail.
+    inputs.taker_liq = 50_000;
+    let err = inputs.check(150).unwrap_err();
+    assert!(err.contains("required taker liquidation ratio"), "{err}");
+}
+
+/// A scheduled ratio update counts when it is lower: anyone can activate it later.
+#[test]
+fn unit_tests_v1_liquidation_rule_uses_the_lower_pending_ratio() {
+    assert_eq!(effective_liq_ratio(70_000, None), 70_000);
+    assert_eq!(effective_liq_ratio(70_000, Some(60_000)), 60_000);
+    assert_eq!(effective_liq_ratio(70_000, Some(80_000)), 70_000);
 }
 
 /// Without a buffer the largest window is (liq − 1.51% − 1%) / 1.0151: 4.42%, 11.31% and

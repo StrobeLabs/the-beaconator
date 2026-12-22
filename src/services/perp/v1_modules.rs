@@ -137,11 +137,14 @@ pub fn min_taker_liq_ratio(
     }
 }
 
-/// Refuses a module set whose taker liquidation ratio is below `min_taker_liq_ratio`: a
+/// Refuses a liquidation ratio (`side` "taker" or "maker") below `min_taker_liq_ratio`: a
 /// liquidation could then close at the adverse edge of the price window, pay the largest
-/// swap fee and the liquidation fee, and leave less than `buffer_bps` of equity.
+/// swap fee and the liquidation fee, and leave less than `buffer_bps` of equity. The rule
+/// covers the maker ratio too: a liquidated maker's residual closes through the taker path
+/// (TRUST_ASSUMPTIONS §2.1).
 pub fn check_liquidation_rule(
-    taker_liq_e6: u32,
+    side: &str,
+    liq_e6: u32,
     price_impact_bound_wad: U256,
     max_swap_fee_e6: U256,
     liq_fee_e6: u32,
@@ -153,36 +156,48 @@ pub fn check_liquidation_rule(
         liq_fee_e6,
         buffer_bps,
     );
-    if U256::from(taker_liq_e6) >= min {
+    if U256::from(liq_e6) >= min {
         return Ok(());
     }
     Err(format!(
-        "liquidation rule: required taker liquidation ratio {min}, actual {taker_liq_e6} \
+        "liquidation rule: required {side} liquidation ratio {min}, actual {liq_e6} \
          (1e6 scale), with buffer {buffer_bps} bps (V1_LIQUIDATION_BUFFER_BPS). Required = \
          priceImpactBound {price_impact_bound_wad} (1e18) + (maxSwapFee {max_swap_fee_e6} + \
          {MAX_PROTOCOL_FEE_E6} protocol cap) x (1 + bound) + liqFee {liq_fee_e6} + buffer"
     ))
 }
 
+/// The liquidation ratio a side can have: the lower of the active one and a scheduled
+/// update (`executableAt` non-zero), which anyone can activate once its delay has passed.
+pub fn effective_liq_ratio(active: u32, pending: Option<u32>) -> u32 {
+    pending.map_or(active, |p| p.min(active))
+}
+
 /// The on-chain inputs of the liquidation rule for one Fees, MarginRatios and PriceImpact
-/// module set.
+/// module set. `taker_liq` and `maker_liq` are `effective_liq_ratio`s.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiquidationInputs {
     pub taker_liq: u32,
+    pub maker_liq: u32,
     pub price_impact_bound: U256,
     pub max_swap_fee: U256,
     pub liq_fee: u32,
 }
 
 impl LiquidationInputs {
+    /// Both sides' liquidation ratios must keep the rule.
     pub fn check(&self, buffer_bps: u32) -> Result<(), String> {
-        check_liquidation_rule(
-            self.taker_liq,
-            self.price_impact_bound,
-            self.max_swap_fee,
-            self.liq_fee,
-            buffer_bps,
-        )
+        for (side, liq) in [("taker", self.taker_liq), ("maker", self.maker_liq)] {
+            check_liquidation_rule(
+                side,
+                liq,
+                self.price_impact_bound,
+                self.max_swap_fee,
+                self.liq_fee,
+                buffer_bps,
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -199,20 +214,38 @@ pub async fn read_liquidation_inputs<P: Provider>(
     let fees_c = IFeesV1::new(fees, provider);
     let ratios_c = IMarginRatiosV1::new(margin_ratios, provider);
     let impact_c = IPriceImpactV1::new(price_impact, provider);
-    let (max_swap_fee, liq_fee, taker, bound) = tokio::try_join!(
-        async { fees_c.maxSwapFee().call().block(block).await },
-        async { fees_c.liqFee().call().block(block).await },
-        async { ratios_c.takerMarginRatios().call().block(block).await },
-        async { impact_c.priceImpactBound().call().block(block).await },
-    )
-    .map_err(|e| {
-        format!(
-            "Failed to read the liquidation rule inputs (Fees {fees}, MarginRatios \
-             {margin_ratios}, PriceImpact {price_impact}): {e}"
+    let (max_swap_fee, liq_fee, taker, maker, pending_taker, pending_maker, bound) =
+        tokio::try_join!(
+            async { fees_c.maxSwapFee().call().block(block).await },
+            async { fees_c.liqFee().call().block(block).await },
+            async { ratios_c.takerMarginRatios().call().block(block).await },
+            async { ratios_c.makerMarginRatios().call().block(block).await },
+            async { ratios_c.pendingTakerRatios().call().block(block).await },
+            async { ratios_c.pendingMakerRatios().call().block(block).await },
+            async { impact_c.priceImpactBound().call().block(block).await },
         )
-    })?;
+        .map_err(|e| {
+            format!(
+                "Failed to read the liquidation rule inputs (Fees {fees}, MarginRatios \
+             {margin_ratios}, PriceImpact {price_impact}): {e}"
+            )
+        })?;
+    let pending = |executable_at: u64, liq: u32| (executable_at != 0).then_some(liq);
     Ok(LiquidationInputs {
-        taker_liq: taker.liq.to::<u32>(),
+        taker_liq: effective_liq_ratio(
+            taker.liq.to::<u32>(),
+            pending(
+                pending_taker.executableAt.to::<u64>(),
+                pending_taker.ratios.liq.to::<u32>(),
+            ),
+        ),
+        maker_liq: effective_liq_ratio(
+            maker.liq.to::<u32>(),
+            pending(
+                pending_maker.executableAt.to::<u64>(),
+                pending_maker.ratios.liq.to::<u32>(),
+            ),
+        ),
         price_impact_bound: bound,
         max_swap_fee,
         liq_fee: liq_fee.to::<u32>(),
