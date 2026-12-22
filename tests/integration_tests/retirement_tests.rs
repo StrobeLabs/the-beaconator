@@ -275,6 +275,13 @@ async fn v1_retirement_refuses_a_module_that_does_not_answer_zero() {
         call(state, retire(perp, true)).await.unwrap_err(),
         Status::Conflict
     );
+    // A status read still reports the step: the Delist tab polls it.
+    let mut observe = retire(perp, true);
+    observe.nonce = None;
+    observe.status_only = true;
+    let observed = call(state, observe).await.unwrap();
+    assert_eq!(observed.step, "stop_funding");
+    assert!(observed.proposal_hash.is_none());
 }
 
 /// Only a v1 perp governed and owned by the Safe, with its setter intact, is retired here.
