@@ -2,6 +2,10 @@
 //! funding by installing the zero funding module, and only once outside positions are
 //! out removes the beacon, which stops the index.
 //!
+//! Independently, as soon as a delist is scheduled, the Safe can lower the perp's TVL
+//! cap to zero. The cap is checked only on fresh USDC ingress, so it stops new positions
+//! and added margin while closes and withdrawals keep working.
+//!
 //! A 1-of-1 Safe owned by this service's signer (testnet) executes each step directly,
 //! as `module_swap` does. Any other Safe gets a proposal, which never implies execution.
 use crate::{
@@ -37,6 +41,8 @@ sol! {
         function governor() external view returns (address);
         function abdicated(bytes4 selector) external view returns (bool);
         function setFundingModule(address newFunding) external;
+        function tvlCap() external view returns (uint256);
+        function lowerTvlCap(uint256 newTvlCap) external;
     }
     #[sol(rpc)]
     interface RetirementOwner {
@@ -60,6 +66,8 @@ pub enum RetirementIntent {
     Beacon,
     /// The next retirement step: the funding stop, then beacon removal when asked.
     Retire,
+    /// Stop new deposits: lower the TVL cap to zero. Independent of the other steps.
+    Cap,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -91,6 +99,13 @@ pub struct RetirementResponse {
     pub owner: String,
     /// The zero funding module is installed and the rate reads zero.
     pub funding_stopped: bool,
+    /// The TVL cap reads zero: no new USDC can enter the market.
+    #[serde(default)]
+    pub tvl_capped: bool,
+    /// The perp's TVL cap as a decimal string, or null when the perp predates the cap
+    /// and has no `tvlCap()`.
+    #[serde(default)]
+    pub tvl_cap: Option<String>,
     pub beacon_registered: bool,
     pub utilization_fees_active: bool,
     pub step: String,
@@ -122,19 +137,27 @@ pub enum RetirementCall {
     None,
     StopFunding,
     UnregisterBeacon,
+    CapTvl,
 }
 
 /// The step for an intent and the call that advances it.
 ///
 /// Funding stops first. The beacon goes only after, because removing it stops the
-/// index that open positions still settle against.
+/// index that open positions still settle against. The TVL cap stands apart: `capped`
+/// is None when the perp has no cap to lower.
 pub fn retirement_step(
     intent: &RetirementIntent,
     stopped: bool,
     registered: bool,
     unregister_beacon: bool,
+    capped: Option<bool>,
 ) -> Result<(&'static str, RetirementCall), Status> {
     Ok(match intent {
+        RetirementIntent::Cap => match capped {
+            None => ("cap_unavailable", RetirementCall::None),
+            Some(false) => ("cap_tvl", RetirementCall::CapTvl),
+            Some(true) => ("tvl_capped", RetirementCall::None),
+        },
         RetirementIntent::Funding | RetirementIntent::Retire if !stopped => {
             ("stop_funding", RetirementCall::StopFunding)
         }
@@ -274,6 +297,7 @@ pub async fn retire_perp(
         .block(block_id)
         .await
         .map_err(|_| Status::BadGateway)?;
+    let tvl_cap = tvl_cap_of(&contract, block_id).await?;
     let zero = zero_module();
     let stopped = zero == Some(modules.funding) && rates.fundingPerDay.is_zero();
     let (step, call) = retirement_step(
@@ -281,6 +305,7 @@ pub async fn retire_perp(
         stopped,
         registered,
         request.unregister_beacon,
+        tvl_cap.map(|cap| cap.is_zero()),
     )?;
     let proposal = match call {
         RetirementCall::None => None,
@@ -294,6 +319,8 @@ pub async fn retire_perp(
             )),
             None => return Err(Status::ServiceUnavailable),
         },
+        RetirementCall::CapTvl if request.status_only => None,
+        RetirementCall::CapTvl => Some((perp, cap_tvl(&contract, block_id).await?)),
         RetirementCall::UnregisterBeacon => {
             // Only the Safe can remove a beacon, so a registry it does not own is a conflict.
             if owner_of(registry, provider, block_id).await? != safe.address {
@@ -314,6 +341,8 @@ pub async fn retire_perp(
         beacon_address: modules.beacon.to_string(),
         owner: owner.to_string(),
         funding_stopped: stopped,
+        tvl_capped: tvl_cap.is_some_and(|cap| cap.is_zero()),
+        tvl_cap: tvl_cap.map(|cap| cap.to_string()),
         beacon_registered: registered,
         utilization_fees_active: rates.longUtilFeePerDay != 0 || rates.shortUtilFeePerDay != 0,
         step: step.into(),
@@ -382,6 +411,47 @@ async fn stop_funding<P: Provider>(
         return Err(Status::Conflict);
     }
     Ok(RetirementPerp::setFundingModuleCall { newFunding: zero }.abi_encode())
+}
+
+/// The perp's TVL cap, or None when the perp predates it: the call reverts or answers
+/// nothing. Any other failure is the RPC's, not the perp's.
+async fn tvl_cap_of<P: Provider>(
+    contract: &RetirementPerp::RetirementPerpInstance<P>,
+    block_id: BlockId,
+) -> Result<Option<U256>, Status> {
+    match contract.tvlCap().call().block(block_id).await {
+        Ok(cap) => Ok(Some(cap)),
+        Err(alloy::contract::Error::ZeroData(..) | alloy::contract::Error::AbiError(_)) => Ok(None),
+        Err(alloy::contract::Error::TransportError(error))
+            if error
+                .as_error_resp()
+                .is_some_and(|resp| resp.message.contains("revert")) =>
+        {
+            Ok(None)
+        }
+        Err(_) => Err(Status::BadGateway),
+    }
+}
+
+/// The calldata that lowers the TVL cap to zero. The route has already verified that
+/// the Safe owns the perp, which `lowerTvlCap` requires; an abdicated setter is refused.
+async fn cap_tvl<P: Provider>(
+    contract: &RetirementPerp::RetirementPerpInstance<P>,
+    block_id: BlockId,
+) -> Result<Vec<u8>, Status> {
+    if contract
+        .abdicated(RetirementPerp::lowerTvlCapCall::SELECTOR.into())
+        .call()
+        .block(block_id)
+        .await
+        .map_err(|_| Status::BadGateway)?
+    {
+        return Err(Status::Conflict);
+    }
+    Ok(RetirementPerp::lowerTvlCapCall {
+        newTvlCap: U256::ZERO,
+    }
+    .abi_encode())
 }
 
 /// The raw answer of `funding((uint128,uint128),(uint128,uint128),uint256)`, selector
@@ -569,7 +639,7 @@ mod tests {
         use RetirementCall::*;
         use RetirementIntent::*;
         let step = |intent, stopped, registered, unregister| {
-            retirement_step(&intent, stopped, registered, unregister)
+            retirement_step(&intent, stopped, registered, unregister, Some(false))
         };
         assert_eq!(
             step(Funding, false, true, true),
@@ -597,6 +667,36 @@ mod tests {
         assert_eq!(
             step(Beacon, true, false, false),
             Ok(("beacon_stopped", None))
+        );
+    }
+
+    /// The cap is its own step, whatever the funding and beacon state.
+    #[test]
+    fn unit_tests_retirement_caps_tvl_independently() {
+        use RetirementCall::*;
+        use RetirementIntent::*;
+        for (stopped, registered) in [(false, true), (true, true), (true, false)] {
+            assert_eq!(
+                retirement_step(&Cap, stopped, registered, true, Some(false)),
+                Ok(("cap_tvl", CapTvl))
+            );
+            assert_eq!(
+                retirement_step(&Cap, stopped, registered, true, Some(true)),
+                Ok(("tvl_capped", None))
+            );
+            assert_eq!(
+                retirement_step(&Cap, stopped, registered, true, Option::None),
+                Ok(("cap_unavailable", None))
+            );
+        }
+        // The other intents never propose the cap.
+        assert_eq!(
+            retirement_step(&Retire, false, true, true, Some(false)),
+            Ok(("stop_funding", StopFunding))
+        );
+        assert_eq!(
+            retirement_step(&Funding, true, true, true, Option::None),
+            Ok(("funding_stopped", None))
         );
     }
 }

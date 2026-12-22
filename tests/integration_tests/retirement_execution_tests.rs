@@ -1,5 +1,5 @@
 use super::retirement_tests::{
-    Harness, ZERO, call, deploy_harness, harness_app, install_zero_module, retire,
+    Harness, ZERO, call, deploy_harness, harness_app, install_zero_module, request, retire,
 };
 use crate::test_utils::{AnvilManager, load_contract_bytecode};
 use alloy::{
@@ -10,7 +10,10 @@ use alloy::{
     sol_types::SolValue,
 };
 use rocket::State;
-use the_beaconator::{models::SafeConfig, routes::retirement::RetirementResponse};
+use the_beaconator::{
+    models::SafeConfig,
+    routes::retirement::{RetirementIntent, RetirementResponse},
+};
 
 /// On a 1-of-1 Safe owned by this service's signer (testnet), each step executes
 /// directly, without the Safe service: funding first, the beacon after.
@@ -88,4 +91,22 @@ async fn v1_retirement_executes_each_step_on_a_single_owner_safe() {
     let after = call(state, run(true, None)).await.unwrap();
     assert_eq!(after.step, "retired");
     assert!(after.proposal_hash.is_none());
+
+    // The cap executes the same way, at the Safe's next nonce.
+    let cap = |plan: Option<RetirementResponse>| {
+        let mut req = request(perp, RetirementIntent::Cap);
+        req.nonce = plan.as_ref().and_then(|p| p.nonce);
+        req.propose = plan.is_some();
+        req.expected_hash = plan.and_then(|p| p.proposal_hash);
+        req
+    };
+    let plan = call(state, cap(None)).await.unwrap();
+    assert_eq!(plan.step, "cap_tvl");
+    assert_eq!(plan.nonce, Some(2));
+    let done = call(state, cap(Some(plan))).await.unwrap();
+    assert!(done.executed && !done.proposed);
+    assert_eq!(harness.cap().call().await.unwrap(), U256::ZERO);
+    let after = call(state, cap(None)).await.unwrap();
+    assert_eq!(after.step, "tvl_capped");
+    assert!(after.tvl_capped && after.proposal_hash.is_none());
 }
