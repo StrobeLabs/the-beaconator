@@ -186,11 +186,18 @@ path selects the kind per beacon from the `index()` reply length (32 bytes = old
 - `POST /deploy_v1_perp_for_beacon`: v1 `createPerp(owner, governor, modules, emaWindow,
   latency, salt, withdrawalConfig)` after a freshness check. `/deploy_perp_for_beacon` is
   the old path. Optional tiers: `leverage` ("5x", matched against each allowed
-  MarginRatios module's live taker init ratio) or `margin_ratios_module`, and
-  `fees_module`. Omitted = the `V1_*_MODULE_ADDRESS` defaults (10x). On Arbitrum One a
-  requested module must be owned by SAFE_ADDRESS.
-- `GET /v1_modules`: the default and allowlisted MarginRatios and Fees modules with their
-  live values (leverage label, ratios, fees and LP fee config, owner).
+  MarginRatios module's live taker init ratio) or `margin_ratios_module`, `fees_module`
+  and `price_impact_module` (the price window). Omitted = the `V1_*_MODULE_ADDRESS`
+  defaults (10x). On Arbitrum One a requested module must be owned by SAFE_ADDRESS.
+- Liquidation rule (perpcity-contracts TRUST_ASSUMPTIONS §2.1, `check_liquidation_rule`):
+  a create or a `/v1_swap_modules` swap is refused when the resulting set has taker liq
+  ratio < δ + (maxSwapFee + 1% protocol cap) × (1 + δ) + liqFee (δ = priceImpactBound).
+- `GET /v1_modules`: the default and allowlisted MarginRatios, Fees and PriceImpact modules
+  with their live values (leverage label, ratios, fees, LP fee config, maxSwapFee,
+  priceImpactBound, owner).
+- `POST /v1_swap_modules`: swaps a v1 perp's Fees, MarginRatios and/or PriceImpact module
+  (each the default or allowlisted) through the governing Safe: preview, then execute
+  with `nonce` + `expected_hash`.
 - `perp_factory_of` also checks the v1 factory (`PerpGuardHook.perps(poolId) == perp`) and
   does not stop at a failed factory read.
 

@@ -1,4 +1,7 @@
-//! Swaps a v1 perp's Fees and/or MarginRatios module through the Safe that governs it.
+//! Swaps a v1 perp's Fees, MarginRatios and/or PriceImpact module through the Safe that
+//! governs it. Each new module is the v1 default or on its allowlist (`V1_FEES_ALLOWED`,
+//! `V1_MARGIN_RATIOS_ALLOWED`, `V1_PRICE_IMPACT_ALLOWED`), and the set the perp has after the
+//! swap must keep the liquidation rule (`check_liquidation_rule`).
 //!
 //! The Safe runs the swap one of two ways, chosen from its live owner set. A 1-of-1 Safe
 //! owned by this service's `PRIVATE_KEY` signer is executed directly: the signer signs the
@@ -10,7 +13,7 @@ use crate::{
     routes::retirement::{MULTI_SEND_CALL_ONLY, multi_send_data},
     services::{
         beacon::core::confirm_tx_on_chain,
-        perp::perp_factory_of,
+        perp::{perp_factory_of, v1_modules::read_liquidation_inputs},
         safe::{SafeCall, SafeOperation, SafeTransactionService},
         transaction::execution::send_with_nonce_retry,
     },
@@ -58,7 +61,7 @@ mod sol_interfaces {
 pub use sol_interfaces::SafeOwners;
 
 sol! {
-    // Perp at perpcity-contracts v1.0.0. Both setters are onlyGovernor notAbdicated and take
+    // Perp at perpcity-contracts v1.0.0. Each setter is onlyGovernor notAbdicated and takes
     // effect at once (each accrues and refreshes rates first).
     #[sol(rpc)]
     interface V1SwapPerp {
@@ -75,6 +78,7 @@ sol! {
         function abdicated(bytes4 selector) external view returns (bool);
         function setFeesModule(address newFees) external;
         function setMarginRatiosModule(address newMarginRatios) external;
+        function setPriceImpactModule(address newPriceImpact) external;
     }
 }
 
@@ -86,6 +90,9 @@ pub struct SwapModulesRequest {
     pub fees_module: Option<String>,
     /// New MarginRatios module: the v1 default or one in `V1_MARGIN_RATIOS_ALLOWED`.
     pub margin_ratios_module: Option<String>,
+    /// New PriceImpact module (the price window): the v1 default or one in
+    /// `V1_PRICE_IMPACT_ALLOWED`.
+    pub price_impact_module: Option<String>,
     /// Carry the swap out (execute or propose, by `mode`). Requires `nonce` and
     /// `expected_hash` from a preview of the same swap.
     #[serde(default)]
@@ -103,10 +110,12 @@ pub struct SwapModulesResponse {
     pub mode: String,
     pub current_fees_module: String,
     pub current_margin_ratios_module: String,
+    pub current_price_impact_module: String,
     /// Set only for a module that changes.
     pub new_fees_module: Option<String>,
     pub new_margin_ratios_module: Option<String>,
-    /// Both setters run in one Safe transaction through MultiSendCallOnly.
+    pub new_price_impact_module: Option<String>,
+    /// More than one setter: they run in one Safe transaction through MultiSendCallOnly.
     pub batched: bool,
     /// The Safe's on-chain nonce.
     pub safe_nonce: u64,
@@ -129,11 +138,12 @@ pub fn allowed(default: Address, allowlist: &[Address], module: Address) -> bool
     module == default || allowlist.contains(&module)
 }
 
-/// The setter calls for a swap, Fees first.
+/// The setter calls for a swap: Fees, then MarginRatios, then PriceImpact.
 pub fn swap_calls(
     perp: Address,
     fees: Option<Address>,
     ratios: Option<Address>,
+    price_impact: Option<Address>,
 ) -> Vec<(Address, Vec<u8>)> {
     let fees = fees.map(|m| {
         (
@@ -147,7 +157,13 @@ pub fn swap_calls(
             V1SwapPerp::setMarginRatiosModuleCall { newMarginRatios: m }.abi_encode(),
         )
     });
-    fees.into_iter().chain(ratios).collect()
+    let price_impact = price_impact.map(|m| {
+        (
+            perp,
+            V1SwapPerp::setPriceImpactModuleCall { newPriceImpact: m }.abi_encode(),
+        )
+    });
+    fees.into_iter().chain(ratios).chain(price_impact).collect()
 }
 
 /// `execute` when the signer alone can authorise a Safe transaction, else `propose`.
@@ -225,7 +241,12 @@ pub async fn swap_v1_modules(
         .as_deref()
         .map(|m| parse_address("margin_ratios_module", m))
         .transpose()?;
-    if perp.is_zero() || (fees.is_none() && ratios.is_none()) {
+    let price_impact = request
+        .price_impact_module
+        .as_deref()
+        .map(|m| parse_address("price_impact_module", m))
+        .transpose()?;
+    if perp.is_zero() || (fees.is_none() && ratios.is_none() && price_impact.is_none()) {
         return Err(refuse(
             Status::BadRequest,
             format!("{perp}: no module to swap"),
@@ -284,6 +305,16 @@ pub async fn swap_v1_modules(
             ),
         ));
     }
+    if let Some(m) = price_impact
+        && !allowed(v1.price_impact_module, &v1.price_impact_allowed, m)
+    {
+        return Err(refuse(
+            Status::UnprocessableEntity,
+            format!(
+                "price_impact_module {m} is not the default and not in V1_PRICE_IMPACT_ALLOWED"
+            ),
+        ));
+    }
 
     let contract = V1SwapPerp::new(perp, provider);
     let installed = contract
@@ -294,12 +325,27 @@ pub async fn swap_v1_modules(
         .map_err(|_| Status::BadGateway)?;
     let new_fees = fees.filter(|m| *m != installed.fees);
     let new_ratios = ratios.filter(|m| *m != installed.marginRatios);
-    if new_fees.is_none() && new_ratios.is_none() {
+    let new_impact = price_impact.filter(|m| *m != installed.priceImpact);
+    if new_fees.is_none() && new_ratios.is_none() && new_impact.is_none() {
         return Err(refuse(
             Status::BadRequest,
             format!("{perp}: the requested modules are already installed"),
         ));
     }
+    // The set the perp has after the swap, so a Fees or MarginRatios swap is checked against
+    // the installed price window too.
+    let inputs = read_liquidation_inputs(
+        provider,
+        new_fees.unwrap_or(installed.fees),
+        new_ratios.unwrap_or(installed.marginRatios),
+        new_impact.unwrap_or(installed.priceImpact),
+        Some(block_id),
+    )
+    .await
+    .map_err(|e| refuse(Status::BadGateway, format!("{perp}: {e}")))?;
+    inputs
+        .check()
+        .map_err(|e| refuse(Status::UnprocessableEntity, format!("{perp}: {e}")))?;
     let governor = contract
         .governor()
         .call()
@@ -318,6 +364,7 @@ pub async fn swap_v1_modules(
     let setters = [
         (new_fees, V1SwapPerp::setFeesModuleCall::SELECTOR),
         (new_ratios, V1SwapPerp::setMarginRatiosModuleCall::SELECTOR),
+        (new_impact, V1SwapPerp::setPriceImpactModuleCall::SELECTOR),
     ];
     for (_, selector) in setters.iter().filter(|(m, _)| m.is_some()) {
         if contract
@@ -334,7 +381,7 @@ pub async fn swap_v1_modules(
         }
     }
 
-    let calls = swap_calls(perp, new_fees, new_ratios);
+    let calls = swap_calls(perp, new_fees, new_ratios, new_impact);
     let batched = calls.len() > 1;
     let multi_send = if batched {
         let code = provider
@@ -427,8 +474,10 @@ pub async fn swap_v1_modules(
         mode: mode.into(),
         current_fees_module: installed.fees.to_string(),
         current_margin_ratios_module: installed.marginRatios.to_string(),
+        current_price_impact_module: installed.priceImpact.to_string(),
         new_fees_module: new_fees.map(|m| m.to_string()),
         new_margin_ratios_module: new_ratios.map(|m| m.to_string()),
+        new_price_impact_module: new_impact.map(|m| m.to_string()),
         batched,
         safe_nonce,
         nonce: Some(nonce),
@@ -505,9 +554,10 @@ pub async fn swap_v1_modules(
         response.proposed = true;
     }
     tracing::info!(
-        "v1_swap_modules: perp {perp} mode {mode} fees {:?} margin_ratios {:?} safe_tx {hash:#x} nonce {nonce} tx {:?}",
+        "v1_swap_modules: perp {perp} mode {mode} fees {:?} margin_ratios {:?} price_impact {:?} safe_tx {hash:#x} nonce {nonce} tx {:?}",
         response.new_fees_module,
         response.new_margin_ratios_module,
+        response.new_price_impact_module,
         response.tx_hash
     );
     Ok(swap_response(response))
@@ -624,7 +674,7 @@ mod tests {
         let perp = Address::repeat_byte(0x11);
         let fees = Address::repeat_byte(0x22);
         let ratios = Address::repeat_byte(0x33);
-        let calls = swap_calls(perp, Some(fees), Some(ratios));
+        let calls = swap_calls(perp, Some(fees), Some(ratios), None);
         assert_eq!(calls.len(), 2);
         assert!(calls.iter().all(|(to, _)| *to == perp));
         assert_eq!(
@@ -644,7 +694,7 @@ mod tests {
     fn unit_tests_module_swap_swap_calls_single_module() {
         let perp = Address::repeat_byte(0x11);
         let ratios = Address::repeat_byte(0x33);
-        let calls = swap_calls(perp, None, Some(ratios));
+        let calls = swap_calls(perp, None, Some(ratios), None);
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].0, perp);
         assert!(
@@ -652,7 +702,61 @@ mod tests {
                 .1
                 .starts_with(&V1SwapPerp::setMarginRatiosModuleCall::SELECTOR)
         );
-        assert!(swap_calls(perp, None, None).is_empty());
+        assert!(swap_calls(perp, None, None, None).is_empty());
+    }
+
+    #[test]
+    fn unit_tests_module_swap_swap_calls_orders_fees_ratios_then_price_impact() {
+        let perp = Address::repeat_byte(0x11);
+        let fees = Address::repeat_byte(0x22);
+        let ratios = Address::repeat_byte(0x33);
+        let window = Address::repeat_byte(0x44);
+        let calls = swap_calls(perp, Some(fees), Some(ratios), Some(window));
+        assert_eq!(calls.len(), 3);
+        assert!(calls.iter().all(|(to, _)| *to == perp));
+        assert_eq!(
+            calls[0].1,
+            V1SwapPerp::setFeesModuleCall { newFees: fees }.abi_encode()
+        );
+        assert_eq!(
+            calls[1].1,
+            V1SwapPerp::setMarginRatiosModuleCall {
+                newMarginRatios: ratios
+            }
+            .abi_encode()
+        );
+        assert_eq!(
+            calls[2].1,
+            V1SwapPerp::setPriceImpactModuleCall {
+                newPriceImpact: window
+            }
+            .abi_encode()
+        );
+        // Perp.sol v1.0.0: setPriceImpactModule(address).
+        assert_eq!(
+            V1SwapPerp::setPriceImpactModuleCall::SELECTOR,
+            alloy::primitives::keccak256("setPriceImpactModule(address)")[..4]
+        );
+
+        let only = swap_calls(perp, None, None, Some(window));
+        assert_eq!(only.len(), 1);
+        assert!(
+            only[0]
+                .1
+                .starts_with(&V1SwapPerp::setPriceImpactModuleCall::SELECTOR)
+        );
+        let pair = swap_calls(perp, Some(fees), None, Some(window));
+        assert_eq!(pair.len(), 2);
+        assert!(
+            pair[0]
+                .1
+                .starts_with(&V1SwapPerp::setFeesModuleCall::SELECTOR)
+        );
+        assert!(
+            pair[1]
+                .1
+                .starts_with(&V1SwapPerp::setPriceImpactModuleCall::SELECTOR)
+        );
     }
 
     #[test]
