@@ -191,9 +191,11 @@ path selects the kind per beacon from the `index()` reply length (32 bytes = old
   and `price_impact_module` (the price window). Omitted = the `V1_*_MODULE_ADDRESS`
   defaults (10x). On Arbitrum One a requested module must be owned by SAFE_ADDRESS.
 - Liquidation rule (perpcity-contracts TRUST_ASSUMPTIONS §2.1, `check_liquidation_rule`):
-  a create or a `/v1_swap_modules` swap is refused when the resulting set has taker liq
-  ratio < δ + (maxSwapFee + 1% protocol cap) × (1 + δ) + liqFee + buffer (δ =
-  priceImpactBound; buffer = `V1_LIQUIDATION_BUFFER_BPS`, default 150 bps).
+  a create or a `/v1_swap_modules` swap is refused when the resulting set has a taker or
+  maker liq ratio (the lower of active and pending) < δ + (maxSwapFee + 1% protocol cap) ×
+  (1 + δ) + liqFee + buffer (δ = priceImpactBound; buffer = `V1_LIQUIDATION_BUFFER_BPS`,
+  default 150 bps). A proposal (multi-owner Safe) is refused with 409 while any queued
+  Safe transaction targets the same perp, so two proposals cannot combine past the rule.
 - `GET /v1_modules`: the default and allowlisted MarginRatios, Fees and PriceImpact modules
   with their live values (leverage label, ratios, fees, LP fee config, maxSwapFee,
   priceImpactBound, owner).

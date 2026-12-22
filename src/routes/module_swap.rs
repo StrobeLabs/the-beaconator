@@ -10,11 +10,11 @@
 use crate::{
     guards::ApiToken,
     models::{ApiResponse, AppState},
-    routes::retirement::{MULTI_SEND_CALL_ONLY, multi_send_data},
+    routes::retirement::{MULTI_SEND_CALL_ONLY, multi_send_data, multi_send_targets},
     services::{
         beacon::core::confirm_tx_on_chain,
         perp::{perp_factory_of, v1_modules::read_liquidation_inputs},
-        safe::{SafeCall, SafeOperation, SafeTransactionService},
+        safe::{QueuedSafeTx, SafeCall, SafeOperation, SafeTransactionService},
         transaction::execution::send_with_nonce_retry,
     },
 };
@@ -165,6 +165,28 @@ pub fn swap_calls(
     });
     fees.into_iter().chain(ratios).chain(price_impact).collect()
 }
+
+/// The lowest nonce of a queued Safe transaction, other than `own` (this swap's own
+/// proposal, on a retry), that calls `perp` directly or inside a MultiSend. A MultiSend call
+/// whose packed transactions do not parse counts as calling it.
+pub fn queued_swap_nonce(queued: &[QueuedSafeTx], perp: Address, own: B256) -> Option<u64> {
+    let calls_perp = |tx: &QueuedSafeTx| {
+        let data: &[u8] = tx.data.as_ref().map_or(&[], |d| d.as_ref());
+        tx.to == perp
+            || match multi_send_targets(data) {
+                Some(targets) => targets.contains(&perp),
+                None => data.starts_with(&MULTI_SEND_SELECTOR),
+            }
+    };
+    queued
+        .iter()
+        .filter(|tx| tx.safe_tx_hash != own && calls_perp(tx))
+        .map(|tx| tx.nonce)
+        .min()
+}
+
+/// `multiSend(bytes)`, the same on MultiSend and MultiSendCallOnly.
+const MULTI_SEND_SELECTOR: [u8; 4] = [0x8d, 0x80, 0xff, 0x0a];
 
 /// `execute` when the signer alone can authorise a Safe transaction, else `propose`.
 pub fn swap_mode(threshold: U256, owners: &[Address], signer: Address) -> &'static str {
@@ -505,6 +527,23 @@ pub async fn swap_v1_modules(
         safe_call,
         nonce,
     );
+    // Each proposal is checked against the modules installed now, so two queued proposals
+    // for one perp could together break the liquidation rule. One at a time.
+    if mode == "propose" {
+        let queued = service()?
+            .queued_transactions(safe.address, safe_nonce)
+            .await
+            .map_err(|e| read_failed("the Safe's queued transactions", e))?;
+        if let Some(n) = queued_swap_nonce(&queued, perp, hash) {
+            return Err(refuse(
+                Status::Conflict,
+                format!(
+                    "a module swap for this perp is already queued (nonce {n}); execute or \
+                     reject it first"
+                ),
+            ));
+        }
+    }
     let mut response = SwapModulesResponse {
         chain_id: state.provider.chain_id,
         perp_address: perp.to_string(),
@@ -748,6 +787,79 @@ fn swap_response(response: SwapModulesResponse) -> Json<ApiResponse<SwapModulesR
 mod tests {
     use super::*;
     use alloy::sol_types::SolCall;
+
+    /// A Transaction Service listing (`multisig-transactions/?executed=false`), trimmed to
+    /// the fields read.
+    fn queued_listing(perp: Address, other: Address) -> Vec<QueuedSafeTx> {
+        let fees = swap_calls(perp, Some(Address::repeat_byte(0x22)), None, None);
+        let batch = swap_calls(
+            perp,
+            None,
+            Some(Address::repeat_byte(0x33)),
+            Some(Address::repeat_byte(0x44)),
+        );
+        let json = serde_json::json!({
+            "count": 4,
+            "next": null,
+            "results": [
+                {"nonce": 5, "to": other, "data": null, "safeTxHash": B256::repeat_byte(1)},
+                {"nonce": "6", "to": MULTI_SEND_CALL_ONLY,
+                 "data": Bytes::from(multi_send_data(&batch)), "safeTxHash": B256::repeat_byte(2)},
+                {"nonce": 7, "to": perp, "data": Bytes::from(fees[0].1.clone()),
+                 "safeTxHash": B256::repeat_byte(3)},
+                {"nonce": 8, "to": other, "data": "0x", "safeTxHash": B256::repeat_byte(4)},
+            ],
+        });
+        serde_json::from_value::<serde_json::Value>(json.clone()).unwrap()["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tx| serde_json::from_value(tx.clone()).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn unit_tests_module_swap_queued_swap_finds_direct_and_multisend_calls() {
+        let perp = Address::repeat_byte(0x11);
+        let other = Address::repeat_byte(0x99);
+        let queued = queued_listing(perp, other);
+        // The MultiSend at nonce 6 calls the perp.
+        assert_eq!(queued_swap_nonce(&queued, perp, B256::ZERO), Some(6));
+        // This swap's own proposal (a retry) does not count; the direct call at 7 does.
+        assert_eq!(
+            queued_swap_nonce(&queued, perp, B256::repeat_byte(2)),
+            Some(7)
+        );
+        // Nothing queued for another perp.
+        assert_eq!(
+            queued_swap_nonce(&queued, Address::repeat_byte(0x12), B256::ZERO),
+            None
+        );
+        assert_eq!(queued_swap_nonce(&[], perp, B256::ZERO), None);
+    }
+
+    /// A MultiSend whose packed transactions do not parse counts as calling the perp.
+    #[test]
+    fn unit_tests_module_swap_queued_swap_fails_closed_on_a_bad_multisend() {
+        let perp = Address::repeat_byte(0x11);
+        let mut data = multi_send_data(&swap_calls(perp, None, None, Some(Address::ZERO)));
+        let len = data.len();
+        data.truncate(len - 40);
+        let tx = QueuedSafeTx {
+            nonce: 3,
+            to: MULTI_SEND_CALL_ONLY,
+            data: Some(Bytes::from(data)),
+            safe_tx_hash: B256::ZERO,
+        };
+        assert_eq!(
+            queued_swap_nonce(&[tx], Address::repeat_byte(0x55), B256::repeat_byte(9)),
+            Some(3)
+        );
+        assert_eq!(
+            MULTI_SEND_SELECTOR,
+            alloy::primitives::keccak256("multiSend(bytes)")[..4]
+        );
+    }
 
     /// An underlying error reaches the log, never the body; the beaconator's own reason does.
     #[test]

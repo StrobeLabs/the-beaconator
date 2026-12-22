@@ -159,6 +159,27 @@ fn zero_module() -> Option<Address> {
         .filter(|module: &Address| !module.is_zero())
 }
 
+/// The targets of a MultiSend(CallOnly) `multiSend(bytes)` call, or `None` when `data` is not
+/// one or its packed transactions do not parse.
+pub fn multi_send_targets(data: &[u8]) -> Option<Vec<Address>> {
+    let call = MultiSendCallOnly::multiSendCall::abi_decode(data).ok()?;
+    let packed = call.transactions.as_ref();
+    let mut targets = Vec::new();
+    let mut at = 0;
+    while at < packed.len() {
+        // operation (1) | to (20) | value (32) | data length (32) | data
+        let header = packed.get(at..at + 85)?;
+        targets.push(Address::from_slice(&header[1..21]));
+        let len = U256::from_be_slice(&header[53..85]);
+        let len: usize = len.try_into().ok()?;
+        at = at.checked_add(85)?.checked_add(len)?;
+        if at > packed.len() {
+            return None;
+        }
+    }
+    Some(targets)
+}
+
 /// Pack calls for MultiSendCallOnly: operation, to, value, data length, data.
 pub fn multi_send_data(calls: &[(Address, Vec<u8>)]) -> Vec<u8> {
     let mut packed = Vec::new();
@@ -548,6 +569,26 @@ fn retirement_response(response: RetirementResponse) -> Json<ApiResponse<Retirem
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unit_tests_multi_send_targets_reads_back_each_call() {
+        let a = Address::repeat_byte(0x0a);
+        let b = Address::repeat_byte(0x0b);
+        let data = multi_send_data(&[(a, vec![1, 2, 3]), (b, Vec::new())]);
+        assert_eq!(multi_send_targets(&data), Some(vec![a, b]));
+        // Packed transactions cut short: the second call's header is incomplete.
+        let mut packed = vec![0_u8];
+        packed.extend_from_slice(a.as_slice());
+        packed.extend_from_slice(&[0_u8; 64]);
+        packed.extend_from_slice(&[0_u8; 10]);
+        let cut = MultiSendCallOnly::multiSendCall {
+            transactions: packed.into(),
+        }
+        .abi_encode();
+        assert_eq!(multi_send_targets(&cut), None);
+        assert_eq!(multi_send_targets(&[0x12, 0x34, 0x56, 0x78]), None);
+    }
+
     /// Each packed call is operation, to, value, length and data, in that order.
     #[test]
     fn unit_tests_multi_send_packs_each_call() {
