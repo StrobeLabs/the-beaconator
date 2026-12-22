@@ -18,4 +18,5 @@ pub mod v1_beacon_integration_tests;
 pub mod modular_registry_tests;
 pub mod wallet_test;
 
+pub mod retirement_execution_tests;
 pub mod retirement_tests;

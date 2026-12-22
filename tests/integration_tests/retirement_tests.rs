@@ -28,10 +28,12 @@ alloy::sol! {
 
 /// The configured zero module. Every retirement test uses this one address, so the
 /// process-wide setting never differs between tests running side by side.
-const ZERO: Address = address!("0x00000000000000000000000000000000000Fee00");
+pub(super) const ZERO: Address = address!("0x00000000000000000000000000000000000Fee00");
 
 /// Install a module at ZERO that answers every call with 32 zero bytes, and name it.
-async fn install_zero_module<P: Provider + AnvilApi<alloy::network::Ethereum>>(provider: &P) {
+pub(super) async fn install_zero_module<P: Provider + AnvilApi<alloy::network::Ethereum>>(
+    provider: &P,
+) {
     provider
         .anvil_set_code(
             ZERO,
@@ -72,7 +74,7 @@ async fn as_safe(rpc_url: &str, safe: Address, to: Address, data: Vec<u8>) {
         .unwrap();
 }
 
-fn request(perp: Address, intent: RetirementIntent) -> Json<RetirementRequest> {
+pub(super) fn request(perp: Address, intent: RetirementIntent) -> Json<RetirementRequest> {
     Json(RetirementRequest {
         perp_address: perp.to_string(),
         intent,
@@ -84,14 +86,14 @@ fn request(perp: Address, intent: RetirementIntent) -> Json<RetirementRequest> {
     })
 }
 
-fn retire(perp: Address, unregister_beacon: bool) -> Json<RetirementRequest> {
+pub(super) fn retire(perp: Address, unregister_beacon: bool) -> Json<RetirementRequest> {
     let mut req = request(perp, RetirementIntent::Retire);
     req.unregister_beacon = unregister_beacon;
     req
 }
 
 /// The harness plays the v1 perp, its factory and hook, the registry and the Safe.
-async fn harness_app(rpc_url: &str, harness: Address) -> AppState {
+pub(super) async fn harness_app(rpc_url: &str, harness: Address) -> AppState {
     let mut app = create_simple_test_app_state().await;
     app.provider.read_provider = std::sync::Arc::new(
         the_beaconator::services::rpc::RpcConfig::build_read_only_provider(rpc_url).unwrap(),
@@ -120,7 +122,7 @@ async fn harness_app(rpc_url: &str, harness: Address) -> AppState {
     app
 }
 
-async fn call(
+pub(super) async fn call(
     state: &State<AppState>,
     req: Json<RetirementRequest>,
 ) -> Result<RetirementResponse, Status> {
@@ -129,7 +131,7 @@ async fn call(
         .map(|response| response.into_inner().data.unwrap())
 }
 
-async fn deploy_harness<P: Provider>(provider: &P) -> Address {
+pub(super) async fn deploy_harness<P: Provider>(provider: &P) -> Address {
     provider
         .send_transaction(
             TransactionRequest::default()

@@ -39,6 +39,13 @@ contract RetirementHarness {
         funding = module;
         rate = 0;
     }
+    // As a Safe, a 2-of-2 by default: steps are proposed, never executed here.
+    uint256 public getThreshold = 2;
+    function getOwners() external view returns (address[] memory owners) {
+        owners = new address[](2);
+        owners[0] = address(this);
+        owners[1] = owner;
+    }
     function isBeaconRegistered(address) external view returns (bool) { return registered; }
     function unregisterBeacon(address) external { require(msg.sender == owner); registered = false; }
 }

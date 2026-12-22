@@ -1,10 +1,16 @@
 //! Retirement of v1 perps, in the order holders need to exit: the Safe first stops
 //! funding by installing the zero funding module, and only once outside positions are
-//! out removes the beacon, which stops the index. Proposals never imply execution.
+//! out removes the beacon, which stops the index.
+//!
+//! A 1-of-1 Safe owned by this service's signer (testnet) executes each step directly,
+//! as `module_swap` does. Any other Safe gets a proposal, which never implies execution.
 use crate::{
     guards::ApiToken,
     models::{ApiResponse, AppState, SafeConfig},
-    routes::IBeaconRegistry,
+    routes::{
+        IBeaconRegistry,
+        module_swap::{SafeOwners, execute, swap_mode},
+    },
     services::{
         perp::perp_factory_of,
         safe::{SafeCall, SafeOperation, SafeTransactionService},
@@ -101,6 +107,13 @@ pub struct RetirementResponse {
     /// The proposal removes the beacon from the registry.
     #[serde(default)]
     pub includes_beacon: bool,
+    /// The `execTransaction` hash, when a 1-of-1 Safe ran the step directly.
+    #[serde(default)]
+    pub tx_hash: Option<String>,
+    /// True only once a receipt confirmed the execution. With `tx_hash` set and this
+    /// false, the transaction was sent but its receipt could not be read: check the hash.
+    #[serde(default)]
+    pub executed: bool,
 }
 
 /// What a retirement step proposes.
@@ -315,6 +328,8 @@ pub async fn retire_perp(
             safe.address
         ),
         proposed: false,
+        tx_hash: None,
+        executed: false,
     };
     let Some((target, data)) = proposal else {
         return Ok(retirement_response(response));
@@ -397,6 +412,24 @@ async fn zero_module_answer<P: Provider>(
         .map_err(|_| Status::Conflict)
 }
 
+/// A 1-of-1 Safe whose only owner is this service's signer runs steps directly: nobody
+/// else could sign a proposal. With a second owner, that owner may want to review it.
+async fn executes_directly(state: &AppState, safe: Address) -> Result<bool, Status> {
+    let owners = SafeOwners::new(safe, &state.provider.read_provider);
+    let threshold = owners
+        .getThreshold()
+        .call()
+        .await
+        .map_err(|_| Status::BadGateway)?;
+    let owners = owners
+        .getOwners()
+        .call()
+        .await
+        .map_err(|_| Status::BadGateway)?;
+    Ok(owners.len() == 1
+        && swap_mode(threshold, &owners, state.wallets.signer.address()) == "execute")
+}
+
 /// Hash the Safe call; with `propose`, simulate it and submit that exact hash.
 #[allow(clippy::too_many_arguments)]
 async fn propose(
@@ -414,10 +447,16 @@ async fn propose(
         data: &data,
         operation: SafeOperation::Call,
     };
-    // The Safe service is consulted only to allocate a nonce for a new proposal.
+    if request.status_only && request.nonce.is_none() {
+        return Ok(());
+    }
+    // A status check never depends on who owns the Safe.
+    let executes = !request.status_only && executes_directly(state, safe.address).await?;
+    // An executed step takes the Safe's next nonce, whatever nonce a plan asks for. The
+    // Safe service is consulted only to allocate a nonce for a new proposal.
     let nonce = match request.nonce {
+        _ if executes => safe_nonce,
         Some(n) => n,
-        None if request.status_only => return Ok(()),
         None => service
             .get_nonce(safe.address)
             .await
@@ -442,7 +481,7 @@ async fn propose(
         .as_ref()
         .and_then(|s| s.parse::<B256>().ok())
         != Some(hash)
-        || request.nonce.is_none()
+        || request.nonce != Some(nonce)
     {
         return Err(Status::Conflict);
     }
@@ -458,6 +497,17 @@ async fn propose(
         )
         .await
         .map_err(|_| Status::Conflict)?;
+    if executes {
+        let (tx_hash, executed) = execute(state, safe.address, safe_call, hash).await?;
+        tracing::info!(
+            "retire_perp: {} step {} nonce {nonce} tx {tx_hash:#x}",
+            request.perp_address,
+            response.step
+        );
+        response.tx_hash = Some(format!("{tx_hash:#x}"));
+        response.executed = executed;
+        return Ok(());
+    }
     if !service
         .proposal_exists(hash)
         .await
@@ -481,7 +531,11 @@ async fn propose(
 fn retirement_response(response: RetirementResponse) -> Json<ApiResponse<RetirementResponse>> {
     Json(ApiResponse {
         success: true,
-        message: if response.proposed {
+        message: if response.executed {
+            "Safe transaction executed"
+        } else if response.tx_hash.is_some() {
+            "Safe transaction sent; its receipt could not be read"
+        } else if response.proposed {
             "Safe proposal submitted; execution remains pending"
         } else {
             "Retirement state verified"

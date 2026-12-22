@@ -242,6 +242,7 @@ jobs:
           # Run beacon integration tests (need Redis + Anvil + mock contracts)
           cargo test beacon_core_integration_tests -- --ignored --nocapture
           cargo test register_beacon_integration_tests -- --ignored --nocapture
+          cargo test retirement_execution_tests -- --ignored --nocapture
           # Cleanup
           ./scripts/anvil-cleanup.sh
 
