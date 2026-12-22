@@ -113,3 +113,33 @@ async fn unit_tests_module_swap_route_unsupported_chain_body_names_it() {
     assert_eq!(status, Status::ServiceUnavailable);
     assert_refusal(&json, "chain 31337");
 }
+
+/// A failed RPC read returns a fixed description: the transport error, which names the RPC
+/// URL and so its API key, stays in the server log.
+#[tokio::test]
+async fn unit_tests_module_swap_route_rpc_failure_body_hides_the_url() {
+    let mut state = crate::test_utils::create_simple_test_app_state().await;
+    state.provider.chain_id = 421614;
+    state.provider.read_provider =
+        crate::test_utils::build_test_read_only_provider("http://127.0.0.1:1/v2/SECRETRPCKEY");
+    state.contracts.v1 = Some(v1());
+    state.contracts.safe = Some(SafeConfig {
+        address: Address::repeat_byte(0x5a),
+        tx_service_url: Some("http://127.0.0.1:1/SECRETSAFEURL".into()),
+        api_key: None,
+    });
+    let client = client(state).await;
+    let perp = Address::repeat_byte(0x11);
+    let window = Address::repeat_byte(0x0b);
+    let (status, json) = post(
+        &client,
+        &format!(r#"{{"perp_address": "{perp}", "price_impact_module": "{window}"}}"#),
+    )
+    .await;
+    assert_eq!(status, Status::BadGateway);
+    assert_eq!(json["message"], "reading the latest block failed", "{json}");
+    let body = json.to_string();
+    for secret in ["SECRETRPCKEY", "127.0.0.1", "url", "SECRETSAFEURL"] {
+        assert!(!body.contains(secret), "{secret} leaked: {body}");
+    }
+}

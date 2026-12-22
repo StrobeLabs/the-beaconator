@@ -217,21 +217,35 @@ fn parse_address(field: &str, value: &str) -> Result<Address, SwapRefusal> {
         .map_err(|_| refuse(Status::BadRequest, format!("invalid {field} '{value}'")))
 }
 
-fn refuse(status: Status, reason: String) -> SwapRefusal {
-    tracing::warn!("v1_swap_modules: {reason}");
+fn body(status: Status, message: String) -> SwapRefusal {
     (
         status,
         Json(ApiResponse {
             success: false,
             data: None,
-            message: reason,
+            message,
         }),
     )
 }
 
+/// A refusal whose reason the beaconator wrote itself (validation, allowlist, liquidation
+/// rule, governor, abdication, ...): the reason goes in the body.
+fn refuse(status: Status, reason: String) -> SwapRefusal {
+    tracing::warn!("v1_swap_modules: {reason}");
+    body(status, reason)
+}
+
+/// A failure of something outside the beaconator (RPC, Safe Transaction Service, signer,
+/// simulation): the body says only what failed. The underlying error can name a URL (the
+/// Safe service's, or an RPC URL with its key), so it goes to the server log only.
+fn failed(status: Status, what: String, detail: impl std::fmt::Display) -> SwapRefusal {
+    tracing::warn!("v1_swap_modules: {what}: {detail}");
+    body(status, what)
+}
+
 /// A failed chain or Safe Transaction Service read.
 fn read_failed(what: &str, e: impl std::fmt::Display) -> SwapRefusal {
-    refuse(Status::BadGateway, format!("reading {what} failed: {e}"))
+    failed(Status::BadGateway, format!("reading {what} failed"), e)
 }
 
 /// Plan a v1 module swap, or carry out the previewed one.
@@ -366,7 +380,7 @@ pub async fn swap_v1_modules(
         Some(block_id),
     )
     .await
-    .map_err(|e| refuse(Status::BadGateway, format!("{perp}: {e}")))?;
+    .map_err(|e| read_failed("the liquidation rule inputs", format!("{perp}: {e}")))?;
     inputs
         .check(v1.liquidation_buffer_bps)
         .map_err(|e| refuse(Status::UnprocessableEntity, format!("{perp}: {e}")))?;
@@ -551,12 +565,12 @@ pub async fn swap_v1_modules(
             .await
             .map(|_| ()),
     }
-    .map_err(|e| refuse(Status::Conflict, format!("{perp}: simulation failed: {e}")))?;
+    .map_err(|e| failed(Status::Conflict, format!("{perp}: simulation failed"), e))?;
 
     if mode == "execute" {
         let (tx_hash, executed) = execute_with_reason(state, safe.address, safe_call, hash)
             .await
-            .map_err(|(status, reason)| refuse(status, reason))?;
+            .map_err(|(status, what, detail)| failed(status, what, detail))?;
         response.tx_hash = Some(format!("{tx_hash:#x}"));
         response.executed = executed;
     } else {
@@ -575,7 +589,13 @@ pub async fn swap_v1_modules(
                     &state.wallets.signer,
                 )
                 .await
-                .map_err(|e| refuse(Status::BadGateway, format!("{perp}: proposal failed: {e}")))?;
+                .map_err(|e| {
+                    failed(
+                        Status::BadGateway,
+                        format!("{perp}: Safe proposal failed"),
+                        e,
+                    )
+                })?;
         }
         response.proposed = true;
     }
@@ -599,35 +619,52 @@ pub(crate) async fn execute(
 ) -> Result<(B256, bool), Status> {
     execute_with_reason(state, safe, call, hash)
         .await
-        .map_err(|(status, reason)| {
-            tracing::warn!("execTransaction: {reason}");
+        .map_err(|(status, what, detail)| {
+            tracing::warn!("execTransaction: {what}: {detail}");
             status
         })
 }
 
-/// `execute`, with the reason of a failure.
+/// A failed execution: its status, a fixed description for the caller and the underlying
+/// error for the server log only.
+type ExecFailure = (Status, String, String);
+
+/// `execute`, with what failed and why.
 async fn execute_with_reason(
     state: &AppState,
     safe: Address,
     call: SafeCall<'_>,
     hash: B256,
-) -> Result<(B256, bool), (Status, String)> {
-    let signature = state
-        .wallets
-        .signer
-        .sign_hash(&hash)
-        .await
-        .map_err(|e| (Status::InternalServerError, format!("signing failed: {e}")))?;
+) -> Result<(B256, bool), ExecFailure> {
+    let signature = state.wallets.signer.sign_hash(&hash).await.map_err(|e| {
+        (
+            Status::InternalServerError,
+            "signing the Safe transaction failed".into(),
+            e.to_string(),
+        )
+    })?;
     let signatures = Bytes::from(exec_signature(&signature));
     let wallet = state
         .wallets
         .manager
         .acquire_any_wallet()
         .await
-        .map_err(|e| (Status::ServiceUnavailable, format!("no pool wallet: {e}")))?;
+        .map_err(|e| {
+            (
+                Status::ServiceUnavailable,
+                "no pool wallet available".into(),
+                e.to_string(),
+            )
+        })?;
     let provider = wallet
         .build_provider(&state.provider.rpc_url)
-        .map_err(|e| (Status::InternalServerError, e))?;
+        .map_err(|e| {
+            (
+                Status::InternalServerError,
+                "building the wallet provider failed".into(),
+                e,
+            )
+        })?;
     let contract = SafeOwners::new(safe, &provider);
     let data = Bytes::copy_from_slice(call.data);
     let pending = send_with_nonce_retry("execTransaction", || {
@@ -652,7 +689,13 @@ async fn execute_with_reason(
         })
     })
     .await
-    .map_err(|e| (Status::BadGateway, e))?;
+    .map_err(|e| {
+        (
+            Status::BadGateway,
+            "sending execTransaction failed".into(),
+            e,
+        )
+    })?;
     let tx_hash = *pending.tx_hash();
     let receipt = match timeout(Duration::from_secs(60), pending.get_receipt()).await {
         Ok(Ok(receipt)) => Some(receipt),
@@ -675,7 +718,14 @@ async fn execute_with_reason(
     });
     let status = receipt.as_ref().map(|receipt| receipt.status());
     let executed = execution_outcome(status.zip(logs.as_deref()), safe)
-        .map_err(|e| (Status::BadGateway, format!("{tx_hash:#x}: {e}")))?;
+        // `execution_outcome` writes its own text: safe for the caller.
+        .map_err(|e| {
+            (
+                Status::BadGateway,
+                format!("{tx_hash:#x}: {e}"),
+                String::new(),
+            )
+        })?;
     Ok((tx_hash, executed))
 }
 
@@ -698,6 +748,22 @@ fn swap_response(response: SwapModulesResponse) -> Json<ApiResponse<SwapModulesR
 mod tests {
     use super::*;
     use alloy::sol_types::SolCall;
+
+    /// An underlying error reaches the log, never the body; the beaconator's own reason does.
+    #[test]
+    fn unit_tests_module_swap_failure_body_carries_no_underlying_error() {
+        let detail = "Safe TX Service request failed: error sending request for url \
+                      (https://safe.example/api/KEY)";
+        let (status, Json(body)) =
+            failed(Status::BadGateway, "Safe proposal failed".into(), detail);
+        assert_eq!(status, Status::BadGateway);
+        assert!(!body.success);
+        assert_eq!(body.message, "Safe proposal failed");
+        let (_, Json(body)) = read_failed("the Safe nonce", detail);
+        assert_eq!(body.message, "reading the Safe nonce failed");
+        let (_, Json(body)) = refuse(Status::UnprocessableEntity, "not in V1_FEES_ALLOWED".into());
+        assert_eq!(body.message, "not in V1_FEES_ALLOWED");
+    }
 
     #[test]
     fn unit_tests_module_swap_allowed_accepts_default_and_allowlist_only() {
