@@ -173,9 +173,12 @@ fn parse_u128(field: &str, raw: &str) -> Result<u128, Status> {
 /// request may pick the leverage tier (`leverage`, e.g. "5x", or `margin_ratios_module`
 /// from `V1_MARGIN_RATIOS_ALLOWED`), the fee tier (`fees_module` from `V1_FEES_ALLOWED`) and
 /// the price window (`price_impact_module` from `V1_PRICE_IMPACT_ALLOWED`); `GET /v1_modules`
-/// lists them. The resulting set must keep the liquidation rule (taker liq ratio >= δ +
-/// maxSwapFee × (1 + δ) + liqFee). The factory reads the beacon with `latency`, so this route first checks that the beacon is
-/// younger than `latency` minus 120 s. `/deploy_perp_for_beacon` stays the old-factory path.
+/// lists them. The resulting set must keep the liquidation rule on both sides: taker and
+/// maker liq ratio (the lower of active and pending) >= δ + (maxSwapFee + 1% protocol-fee
+/// cap) × (1 + δ) + liqFee + `V1_LIQUIDATION_BUFFER_BPS` (δ = priceImpactBound; the
+/// defaults are checked too). The factory reads the beacon with `latency`, so this route
+/// first checks that the beacon is younger than `latency` minus 120 s.
+/// `/deploy_perp_for_beacon` stays the old-factory path.
 #[openapi(tag = "Perpetual")]
 #[post("/deploy_v1_perp_for_beacon", data = "<request>")]
 pub async fn deploy_v1_perp_for_beacon_endpoint(
