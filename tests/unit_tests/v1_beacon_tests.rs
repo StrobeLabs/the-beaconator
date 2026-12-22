@@ -251,6 +251,7 @@ fn params() -> DeployV1PerpParams {
         margin_ratios_module: None,
         leverage: None,
         fees_module: None,
+        price_impact_module: None,
     }
 }
 
@@ -365,22 +366,35 @@ fn unit_tests_v1_salt_keeps_old_requests_and_separates_tiers() {
     let base = B256::repeat_byte(0xaa);
     let module = Address::repeat_byte(0x05);
     let fees = Address::repeat_byte(0xf1);
+    let window = Address::repeat_byte(0xb4);
 
     // No tier named: the salt is the base, as before.
-    assert_eq!(derive_salt(base, None, None, None), base);
+    assert_eq!(derive_salt(base, None, None, None, None), base);
     // A named MarginRatios module: the same salt as before this change.
     assert_eq!(
-        derive_salt(base, Some(module), None, None),
+        derive_salt(base, Some(module), None, None, None),
         alloy::primitives::keccak256(alloy::sol_types::SolValue::abi_encode(&(base, module)))
+    );
+    // A named Fees module: the same salt as before the price-window tier.
+    assert_eq!(
+        derive_salt(base, None, None, Some(fees), None),
+        alloy::primitives::keccak256(alloy::sol_types::SolValue::abi_encode(&(
+            base,
+            alloy::primitives::keccak256("fees"),
+            fees
+        )))
     );
 
     let salts = [
-        derive_salt(base, None, None, None),
-        derive_salt(base, Some(module), None, None),
-        derive_salt(base, None, Some(500), None),
-        derive_salt(base, None, Some(300), None),
-        derive_salt(base, None, None, Some(fees)),
-        derive_salt(base, None, Some(500), Some(fees)),
+        derive_salt(base, None, None, None, None),
+        derive_salt(base, Some(module), None, None, None),
+        derive_salt(base, None, Some(500), None, None),
+        derive_salt(base, None, Some(300), None, None),
+        derive_salt(base, None, None, Some(fees), None),
+        derive_salt(base, None, Some(500), Some(fees), None),
+        derive_salt(base, None, None, None, Some(window)),
+        derive_salt(base, None, None, Some(fees), Some(window)),
+        derive_salt(base, None, None, None, Some(fees)),
     ];
     for (i, a) in salts.iter().enumerate() {
         for b in &salts[i + 1..] {

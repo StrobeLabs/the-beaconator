@@ -18,8 +18,13 @@ use crate::routes::{IMarginRatiosV1, IPerpFactoryV1, IPerpGuardHookV1, IPerpV1};
 use crate::services::beacon::v1::{self as beacon_v1, VerifierKind};
 use crate::services::transaction::execution::send_with_nonce_retry;
 
-use super::v1_modules::{check_fees_module, read_fee_tier, resolve_margin_ratios_by_leverage};
-pub use super::v1_modules::{resolve_fees_module, resolve_margin_ratios_module};
+use super::v1_modules::{
+    check_fees_module, check_price_impact_module, read_fee_tier, read_liquidation_inputs,
+    read_price_impact_tier, resolve_margin_ratios_by_leverage,
+};
+pub use super::v1_modules::{
+    resolve_fees_module, resolve_margin_ratios_module, resolve_price_impact_module,
+};
 
 /// The beacon must still be fresh when createPerp executes, so leave this much time for
 /// signing and inclusion.
@@ -49,6 +54,9 @@ pub struct DeployV1PerpParams {
     pub leverage: Option<u64>,
     /// Fees module for this market (the fee tier). `None` = the configured default.
     pub fees_module: Option<Address>,
+    /// PriceImpact module for this market (the price window). `None` = the configured
+    /// default.
+    pub price_impact_module: Option<Address>,
 }
 
 pub struct DeployedV1Perp {
@@ -61,6 +69,7 @@ pub struct DeployedV1Perp {
     pub tx_hash: B256,
     pub margin_ratios_module: Address,
     pub fees_module: Address,
+    pub price_impact_module: Address,
 }
 
 /// Input checks that need no chain read.
@@ -101,6 +110,7 @@ pub fn derive_salt(
     margin_ratios_module: Option<Address>,
     leverage: Option<u64>,
     fees_module: Option<Address>,
+    price_impact_module: Option<Address>,
 ) -> B256 {
     let mut salt = base;
     if let Some(m) = margin_ratios_module {
@@ -111,6 +121,9 @@ pub fn derive_salt(
     }
     if let Some(f) = fees_module {
         salt = keccak256((salt, keccak256("fees"), f).abi_encode());
+    }
+    if let Some(m) = price_impact_module {
+        salt = keccak256((salt, keccak256("price_impact"), m).abi_encode());
     }
     salt
 }
@@ -176,6 +189,11 @@ pub async fn deploy_v1_perp_for_beacon(
         )?,
     };
     let fees = resolve_fees_module(v1.fees_module, &v1.fees_allowed, p.fees_module)?;
+    let price_impact = resolve_price_impact_module(
+        v1.price_impact_module,
+        &v1.price_impact_allowed,
+        p.price_impact_module,
+    )?;
     // The owner checks apply to a requested (tier) module only. The default modules are
     // the deployment's own; checking them here could stop every v1 create on production
     // if their owner is not SAFE_ADDRESS. The 10x stop applies to every module.
@@ -189,6 +207,10 @@ pub async fn deploy_v1_perp_for_beacon(
     if p.fees_module.is_some() {
         let tier = read_fee_tier(read, fees).await?;
         check_fees_module(fees, tier.owner, safe_owner(true)?)?;
+    }
+    if p.price_impact_module.is_some() {
+        let tier = read_price_impact_tier(read, price_impact).await?;
+        check_price_impact_module(price_impact, tier.owner, safe_owner(true)?)?;
     }
     let ratios_module = IMarginRatiosV1::new(margin_ratios, read);
     let taker = ratios_module
@@ -207,6 +229,11 @@ pub async fn deploy_v1_perp_for_beacon(
         module_owner,
         required_owner,
     )?;
+    // The price window, the fees and the liquidation ratio together must not let a
+    // liquidation leave bad debt. Checked for every set, defaults included.
+    read_liquidation_inputs(read, fees, margin_ratios, price_impact, None)
+        .await?
+        .check()?;
 
     let reading = beacon_v1::read_index(&*state.provider.read_provider, p.beacon).await?;
     let (VerifierKind::V1, Some(updated_at)) = (reading.kind, reading.updated_at) else {
@@ -236,7 +263,7 @@ pub async fn deploy_v1_perp_for_beacon(
         fees,
         funding: v1.funding_module,
         marginRatios: margin_ratios,
-        priceImpact: v1.price_impact_module,
+        priceImpact: price_impact,
         pricing: v1.pricing_module,
     };
     let withdrawal = IPerpFactoryV1::WithdrawalConfig {
@@ -308,6 +335,7 @@ pub async fn deploy_v1_perp_for_beacon(
         tx_hash: receipt.transaction_hash,
         margin_ratios_module: margin_ratios,
         fees_module: fees,
+        price_impact_module: price_impact,
     })
 }
 
