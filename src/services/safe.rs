@@ -99,6 +99,28 @@ struct MultisigTxSummary {
     nonce: u64,
 }
 
+/// A queued (not executed) multisig transaction, as the Transaction Service lists it.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueuedSafeTx {
+    #[serde(deserialize_with = "deserialize_u64_or_string")]
+    pub nonce: u64,
+    pub to: Address,
+    #[serde(default)]
+    pub data: Option<alloy::primitives::Bytes>,
+    pub safe_tx_hash: B256,
+}
+
+#[derive(Deserialize)]
+struct QueuedTxListResponse {
+    results: Vec<QueuedSafeTx>,
+    #[serde(default)]
+    next: Option<String>,
+}
+
+/// Most queued transactions one listing reads; more fails closed.
+const QUEUED_PAGE: usize = 100;
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ProposeTransactionRequest {
@@ -211,6 +233,33 @@ impl SafeTransactionService {
             next_nonce
         );
         Ok(next_nonce)
+    }
+
+    /// Every queued transaction of `safe_address` with a nonce of at least `min_nonce` (the
+    /// Safe's on-chain nonce: lower ones can no longer execute). Fails when the service has
+    /// more than one page of them, so a long queue cannot hide one.
+    pub async fn queued_transactions(
+        &self,
+        safe_address: Address,
+        min_nonce: u64,
+    ) -> Result<Vec<QueuedSafeTx>, String> {
+        let url = format!(
+            "{}/api/v1/safes/{}/multisig-transactions/?executed=false&nonce__gte={min_nonce}\
+             &ordering=nonce&limit={QUEUED_PAGE}",
+            self.base_url,
+            safe_address.to_checksum(None)
+        );
+        let list = self.fetch_json::<QueuedTxListResponse>(&url).await?;
+        if list.next.is_some() || list.results.len() > QUEUED_PAGE {
+            return Err(format!(
+                "more than {QUEUED_PAGE} queued Safe transactions; clear the queue first"
+            ));
+        }
+        Ok(list
+            .results
+            .into_iter()
+            .filter(|tx| tx.nonce >= min_nonce)
+            .collect())
     }
 
     /// Fetch JSON from a URL with error handling.
@@ -422,6 +471,74 @@ impl SafeTransactionService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Serves one HTTP request with `body` and returns the request line it got.
+    async fn serve_once(body: &'static str) -> (String, tokio::task::JoinHandle<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0_u8; 1024];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = socket.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buf[..n]);
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+                 Connection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            let text = String::from_utf8_lossy(&request).to_string();
+            text.lines().next().unwrap_or_default().to_string()
+        });
+        (url, handle)
+    }
+
+    #[tokio::test]
+    async fn unit_tests_queued_transactions_reads_the_pending_queue() {
+        let (url, request) = serve_once(
+            r#"{"count":2,"next":null,"previous":null,"results":[
+                {"nonce":4,"to":"0x1111111111111111111111111111111111111111","data":null,
+                 "safeTxHash":"0x0101010101010101010101010101010101010101010101010101010101010101"},
+                {"nonce":"7","to":"0x2222222222222222222222222222222222222222","data":"0xabcd",
+                 "safeTxHash":"0x0202020202020202020202020202020202020202020202020202020202020202"}
+            ]}"#,
+        )
+        .await;
+        let service = SafeTransactionService::new(&url, None);
+        let safe = Address::repeat_byte(0x5a);
+        let queued = service.queued_transactions(safe, 5).await.unwrap();
+        // Below the on-chain nonce: dropped even if the service lists it.
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].nonce, 7);
+        assert_eq!(queued[0].to, Address::repeat_byte(0x22));
+        assert_eq!(
+            queued[0].data.as_ref().map(|d| d.to_vec()),
+            Some(vec![0xab, 0xcd])
+        );
+        let line = request.await.unwrap();
+        assert!(line.contains("executed=false"), "{line}");
+        assert!(line.contains("nonce__gte=5"), "{line}");
+        assert!(line.contains(&safe.to_checksum(None)), "{line}");
+    }
+
+    #[tokio::test]
+    async fn unit_tests_queued_transactions_fails_closed_past_one_page() {
+        let (url, _request) =
+            serve_once(r#"{"count":101,"next":"https://x/?offset=100","results":[]}"#).await;
+        let service = SafeTransactionService::new(&url, None);
+        let err = service
+            .queued_transactions(Address::repeat_byte(0x5a), 0)
+            .await
+            .unwrap_err();
+        assert!(err.contains("more than 100"), "{err}");
+    }
 
     fn built_request(service: &SafeTransactionService) -> reqwest::Request {
         service

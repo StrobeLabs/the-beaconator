@@ -260,6 +260,8 @@ pub struct DeployV1PerpForBeaconResponse {
     pub margin_ratios_module: String,
     /// The Fees module the perp was created with.
     pub fees_module: String,
+    /// The PriceImpact module the perp was created with.
+    pub price_impact_module: String,
 }
 
 /// A MarginRatios module a v1 perp may be created with. Ratios are scaled by 1e6.
@@ -301,6 +303,22 @@ pub struct V1FeesTier {
     /// True when the LP fee does not decay with liquidity (startFee == targetFee). The
     /// volatility add-on can still raise it up to `lp_max_fee_multiplier`.
     pub flat_lp_fee: Option<bool>,
+    /// `maxSwapFee()`: creator + insurance + the largest LP fee, without the protocol fee.
+    pub max_swap_fee: Option<u64>,
+    pub error: Option<String>,
+}
+
+/// A PriceImpact module (price window) a v1 perp may be created with or swapped to.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct V1PriceImpactTier {
+    pub module: String,
+    /// True for `V1_PRICE_IMPACT_MODULE_ADDRESS`, used when a request names none.
+    pub default: bool,
+    pub owner: Option<String>,
+    /// `priceImpactBound()`, WAD-scaled decimal string (20000000000000000 = 2%).
+    pub price_impact_bound: Option<String>,
+    /// The same bound on the 1e6 scale of the other tiers (20000 = 2%), rounded.
+    pub price_impact_bound_e6: Option<u64>,
     pub error: Option<String>,
 }
 
@@ -309,4 +327,5 @@ pub struct V1FeesTier {
 pub struct V1ModulesResponse {
     pub margin_ratios: Vec<V1MarginRatiosTier>,
     pub fees: Vec<V1FeesTier>,
+    pub price_impact: Vec<V1PriceImpactTier>,
 }

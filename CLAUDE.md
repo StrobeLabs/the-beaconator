@@ -166,6 +166,8 @@ V1_FEES_MODULE_ADDRESS=0x...                  # and V1_FUNDING_ / V1_MARGIN_RATI
                                               # V1_PRICE_IMPACT_ / V1_PRICING_MODULE_ADDRESS
 V1_MARGIN_RATIOS_ALLOWED=0x...,0x...         # optional: other leverage-tier modules a v1 perp may name
 V1_FEES_ALLOWED=0x...,0x...                  # optional: other fee-tier modules a v1 perp may name
+V1_PRICE_IMPACT_ALLOWED=0x...,0x...          # optional: other price-window (priceImpactBound) modules
+V1_LIQUIDATION_BUFFER_BPS=150                 # optional: liquidation rule safety buffer (bps, 0 allowed)
 ```
 
 ## v1 beacon kind (cutover plan row 2c)
@@ -185,11 +187,21 @@ path selects the kind per beacon from the `index()` reply length (32 bytes = old
 - `POST /deploy_v1_perp_for_beacon`: v1 `createPerp(owner, governor, modules, emaWindow,
   latency, salt, withdrawalConfig)` after a freshness check. `/deploy_perp_for_beacon` is
   the old path. Optional tiers: `leverage` ("5x", matched against each allowed
-  MarginRatios module's live taker init ratio) or `margin_ratios_module`, and
-  `fees_module`. Omitted = the `V1_*_MODULE_ADDRESS` defaults (10x). On Arbitrum One a
-  requested module must be owned by SAFE_ADDRESS.
-- `GET /v1_modules`: the default and allowlisted MarginRatios and Fees modules with their
-  live values (leverage label, ratios, fees and LP fee config, owner).
+  MarginRatios module's live taker init ratio) or `margin_ratios_module`, `fees_module`
+  and `price_impact_module` (the price window). Omitted = the `V1_*_MODULE_ADDRESS`
+  defaults (10x). On Arbitrum One a requested module must be owned by SAFE_ADDRESS.
+- Liquidation rule (perpcity-contracts TRUST_ASSUMPTIONS §2.1, `check_liquidation_rule`):
+  a create or a `/v1_swap_modules` swap is refused when the resulting set has a taker or
+  maker liq ratio (the lower of active and pending) < δ + (maxSwapFee + 1% protocol cap) ×
+  (1 + δ) + liqFee + buffer (δ = priceImpactBound; buffer = `V1_LIQUIDATION_BUFFER_BPS`,
+  default 150 bps). A proposal (multi-owner Safe) is refused with 409 while any queued
+  Safe transaction targets the same perp, so two proposals cannot combine past the rule.
+- `GET /v1_modules`: the default and allowlisted MarginRatios, Fees and PriceImpact modules
+  with their live values (leverage label, ratios, fees, LP fee config, maxSwapFee,
+  priceImpactBound, owner).
+- `POST /v1_swap_modules`: swaps a v1 perp's Fees, MarginRatios and/or PriceImpact module
+  (each the default or allowlisted) through the governing Safe: preview, then execute
+  with `nonce` + `expected_hash`.
 - `perp_factory_of` also checks the v1 factory (`PerpGuardHook.perps(poolId) == perp`) and
   does not stop at a failed factory read.
 

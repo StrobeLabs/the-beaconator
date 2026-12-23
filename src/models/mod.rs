@@ -32,6 +32,6 @@ pub use responses::{
 };
 pub use responses::{
     CreateV1IdentityBeaconResponse, DeployV1PerpForBeaconResponse, V1FeesTier, V1MarginRatiosTier,
-    V1ModulesResponse,
+    V1ModulesResponse, V1PriceImpactTier,
 };
 pub use wallet::{RedisKeys, WalletInfo, WalletManagerConfig, WalletStatus};

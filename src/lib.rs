@@ -158,6 +158,20 @@ const V1_ADDRESS_VARS: [&str; 8] = [
 
 /// Parse an optional comma-separated address list. Unset or blank = empty. A malformed
 /// entry fails startup: a typo must not silently drop an address.
+/// `V1_LIQUIDATION_BUFFER_BPS`: unset or blank = 150 (1.5%); otherwise basis points in
+/// 0..=10000.
+pub fn parse_liquidation_buffer_bps(raw: Option<&str>) -> Result<u32, String> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(services::perp::v1_modules::DEFAULT_LIQUIDATION_BUFFER_BPS);
+    };
+    match raw.parse::<u32>() {
+        Ok(bps) if bps <= 10_000 => Ok(bps),
+        _ => Err(format!(
+            "V1_LIQUIDATION_BUFFER_BPS '{raw}' must be basis points in 0..=10000"
+        )),
+    }
+}
+
 fn parse_address_list(key: &str) -> Vec<Address> {
     std::env::var(key)
         .ok()
@@ -211,6 +225,11 @@ fn load_v1_contracts() -> Option<models::V1Contracts> {
         pricing_module: addr(7),
         margin_ratios_allowed: parse_address_list("V1_MARGIN_RATIOS_ALLOWED"),
         fees_allowed: parse_address_list("V1_FEES_ALLOWED"),
+        price_impact_allowed: parse_address_list("V1_PRICE_IMPACT_ALLOWED"),
+        liquidation_buffer_bps: parse_liquidation_buffer_bps(
+            std::env::var("V1_LIQUIDATION_BUFFER_BPS").ok().as_deref(),
+        )
+        .unwrap_or_else(|e| panic!("{e}")),
     };
     tracing::info!("v1 deployment configured: {:?}", v1);
     Some(v1)
@@ -266,6 +285,7 @@ fn audit_environment() {
         "LEGACY_PERP_FACTORY_ADDRESSES",
         "V1_MARGIN_RATIOS_ALLOWED",
         "V1_FEES_ALLOWED",
+        "V1_PRICE_IMPACT_ALLOWED",
     ];
     const ADDRESS_VARS_OPTIONAL: &[&str] = &[
         // v1 deployment (perpcity-contracts v1.0.0, beacons f762da1); all or none, see
@@ -324,6 +344,9 @@ fn audit_environment() {
         // selection, and how often the sweep refreshes cached balances.
         "WALLET_MIN_ETH_WEI",
         "WALLET_BALANCE_SWEEP_SECS",
+        // Liquidation rule safety buffer (basis points, default 150), see
+        // `load_v1_contracts`.
+        "V1_LIQUIDATION_BUFFER_BPS",
         // Touch-on-update side-loop (src/services/touch). All optional; the
         // feature is off unless TOUCH_ON_UPDATE_ENABLED is truthy, and BOT_API_URL
         // + BOT_API_KEY + MULTICALL3_ADDRESS are then required (checked at spawn).

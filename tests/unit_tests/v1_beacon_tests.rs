@@ -3,6 +3,7 @@
 //! on-chain `bind` and nonce tests are in integration_tests/v1_beacon_integration_tests.rs.
 
 use alloy::primitives::{Address, B256, U256};
+use the_beaconator::parse_liquidation_buffer_bps;
 use the_beaconator::services::beacon::SkipReason;
 use the_beaconator::services::beacon::v1::{
     self, HEARTBEAT_MIN_AGE_SECS, V1Gate, VerifierKind, decode_index_return,
@@ -14,9 +15,234 @@ use the_beaconator::services::perp::v1::{
     resolve_margin_ratios_module, validate_params,
 };
 use the_beaconator::services::perp::v1_modules::{
-    candidates, check_fees_module, leverage_hundredths, leverage_label, parse_leverage,
-    pick_by_leverage,
+    DEFAULT_LIQUIDATION_BUFFER_BPS, LiquidationInputs, MAX_PROTOCOL_FEE_E6, PriceImpactTier,
+    candidates, check_fees_module, check_liquidation_rule, check_price_impact_module,
+    effective_liq_ratio, leverage_hundredths, leverage_label, min_taker_liq_ratio, parse_leverage,
+    pick_by_leverage, resolve_price_impact_module,
 };
+
+/// `pct` percent as a WAD-scaled priceImpactBound.
+fn bound_pct(pct: u64) -> U256 {
+    U256::from(pct) * U256::from(10_000_000_000_000_000_u64)
+}
+
+#[test]
+fn unit_tests_v1_price_impact_module_is_default_or_allowlisted() {
+    let default = Address::repeat_byte(0xb0);
+    let four = Address::repeat_byte(0xb4);
+    let typo = Address::repeat_byte(0x66);
+
+    assert_eq!(
+        resolve_price_impact_module(default, &[four], None),
+        Ok(default)
+    );
+    assert_eq!(
+        resolve_price_impact_module(default, &[four], Some(default)),
+        Ok(default)
+    );
+    assert_eq!(
+        resolve_price_impact_module(default, &[four], Some(four)),
+        Ok(four)
+    );
+    let err = resolve_price_impact_module(default, &[four], Some(typo)).unwrap_err();
+    assert!(err.contains("V1_PRICE_IMPACT_ALLOWED"), "{err}");
+    assert!(resolve_price_impact_module(default, &[], Some(four)).is_err());
+
+    let safe = Address::repeat_byte(0x5a);
+    let other = Address::repeat_byte(0x99);
+    assert!(check_price_impact_module(four, safe, Some(safe)).is_ok());
+    assert!(check_price_impact_module(four, other, None).is_ok());
+    let err = check_price_impact_module(four, other, Some(safe)).unwrap_err();
+    assert!(err.contains("PriceImpact module"), "{err}");
+}
+
+#[test]
+fn unit_tests_v1_price_impact_bound_e6() {
+    let tier = |bound| PriceImpactTier {
+        module: Address::ZERO,
+        owner: Address::ZERO,
+        bound,
+    };
+    assert_eq!(tier(bound_pct(2)).bound_e6(), 20_000);
+    assert_eq!(
+        tier(U256::from(15_000_000_000_000_000_u64)).bound_e6(),
+        15_000
+    );
+    assert_eq!(tier(U256::ZERO).bound_e6(), 0);
+}
+
+/// The configured V1_FEES_MODULE_ADDRESS on Arbitrum One (0xf077…97C2): δ 2%, maxSwapFee
+/// 0.86% + 1% protocol, liqFee 0.5%, no buffer:
+/// 2 + 1.86 × 1.02 + 0.5 = 4.3972%, 43972 on the 1e6 scale. One wei more of δ rounds up.
+#[test]
+fn unit_tests_v1_liquidation_rule_minimum_matches_the_formula() {
+    assert_eq!(
+        min_taker_liq_ratio(bound_pct(2), U256::from(8_600), 5_000, 0),
+        U256::from(43_972)
+    );
+    assert_eq!(
+        min_taker_liq_ratio(bound_pct(2) + U256::from(1), U256::from(8_600), 5_000, 0),
+        U256::from(43_973)
+    );
+    // The buffer adds its basis points x100 on the 1e6 scale.
+    assert_eq!(
+        min_taker_liq_ratio(bound_pct(2), U256::from(8_600), 5_000, 150),
+        U256::from(58_972)
+    );
+    // No window and no fees: only the protocol-fee cap (and the buffer).
+    assert_eq!(
+        min_taker_liq_ratio(U256::ZERO, U256::ZERO, 0, 0),
+        U256::from(MAX_PROTOCOL_FEE_E6)
+    );
+    assert_eq!(
+        min_taker_liq_ratio(U256::ZERO, U256::ZERO, 0, DEFAULT_LIQUIDATION_BUFFER_BPS),
+        U256::from(MAX_PROTOCOL_FEE_E6 + 15_000)
+    );
+    // An exact result is not rounded up: δ 1%, fees 0 + 1% protocol, liq 0:
+    // 1 + 1 × 1.01 = 2.01%.
+    assert_eq!(
+        min_taker_liq_ratio(bound_pct(1), U256::ZERO, 0, 0),
+        U256::from(20_100)
+    );
+    // Absurd module values saturate and fail the rule instead of overflowing.
+    assert!(
+        check_liquidation_rule("taker", u32::MAX, U256::MAX, U256::MAX, u32::MAX, u32::MAX)
+            .is_err()
+    );
+}
+
+#[test]
+fn unit_tests_v1_liquidation_rule_edges() {
+    // Exactly at the minimum passes; one below fails.
+    let min = 20_100_u32;
+    assert!(check_liquidation_rule("taker", min, bound_pct(1), U256::ZERO, 0, 0).is_ok());
+    assert!(check_liquidation_rule("taker", min - 1, bound_pct(1), U256::ZERO, 0, 0).is_err());
+    // A minimum just above an integer needs the next one.
+    let over = bound_pct(2) + U256::from(1);
+    assert!(check_liquidation_rule("taker", 43_973, over, U256::from(8_600), 5_000, 0).is_ok());
+    assert!(check_liquidation_rule("taker", 43_972, over, U256::from(8_600), 5_000, 0).is_err());
+    assert!(
+        check_liquidation_rule("taker", 43_972, bound_pct(2), U256::from(8_600), 5_000, 0).is_ok()
+    );
+}
+
+/// The refusal names the required and the actual ratio and the buffer.
+#[test]
+fn unit_tests_v1_liquidation_rule_refusal_message() {
+    let err = check_liquidation_rule(
+        "taker",
+        70_000,
+        bound_pct(4),
+        U256::from(5_100),
+        10_000,
+        150,
+    )
+    .unwrap_err();
+    // 4 + 1.51 × 1.04 + 1 + 1.5 = 8.0704%.
+    assert!(
+        err.contains("required taker liquidation ratio 80704"),
+        "{err}"
+    );
+    assert!(err.contains("actual 70000"), "{err}");
+    assert!(err.contains("buffer 150 bps"), "{err}");
+}
+
+/// Live Arbitrum One values (2026-12-22): the Fees module every live perp uses
+/// (0x87B7…c15c: maxSwapFee 5100, liqFee 10000) and the 10x, 5x and 3x taker liq ratios
+/// (7%, 14%, 23.3334%) at a window of `basis_points`.
+fn live_inputs(taker_liq: u32, basis_points: u64) -> LiquidationInputs {
+    LiquidationInputs {
+        taker_liq,
+        // Live maker liq ratio on every tier: 90%.
+        maker_liq: 900_000,
+        price_impact_bound: U256::from(basis_points) * U256::from(100_000_000_000_000_u64),
+        max_swap_fee: U256::from(5_100),
+        liq_fee: 10_000,
+    }
+}
+
+/// The maker ratio must keep the rule too: a liquidated maker's residual closes through the
+/// taker path.
+#[test]
+fn unit_tests_v1_liquidation_rule_checks_the_maker_side() {
+    let mut inputs = live_inputs(140_000, 200);
+    assert!(inputs.check(150).is_ok());
+    inputs.maker_liq = 50_000;
+    let err = inputs.check(150).unwrap_err();
+    assert!(err.contains("required maker liquidation ratio"), "{err}");
+    assert!(err.contains("actual 50000"), "{err}");
+    // The taker side is reported first when both fail.
+    inputs.taker_liq = 50_000;
+    let err = inputs.check(150).unwrap_err();
+    assert!(err.contains("required taker liquidation ratio"), "{err}");
+}
+
+/// A scheduled ratio update counts when it is lower: anyone can activate it later.
+#[test]
+fn unit_tests_v1_liquidation_rule_uses_the_lower_pending_ratio() {
+    assert_eq!(effective_liq_ratio(70_000, None), 70_000);
+    assert_eq!(effective_liq_ratio(70_000, Some(60_000)), 60_000);
+    assert_eq!(effective_liq_ratio(70_000, Some(80_000)), 70_000);
+}
+
+/// Without a buffer the largest window is (liq − 1.51% − 1%) / 1.0151: 4.42%, 11.31% and
+/// 20.51%.
+#[test]
+fn unit_tests_v1_liquidation_rule_on_mainnet_tiers_without_buffer() {
+    for (taker_liq, max_bp) in [(70_000, 442), (140_000, 1131), (233_334, 2051)] {
+        assert!(live_inputs(taker_liq, 200).check(0).is_ok());
+        assert!(
+            live_inputs(taker_liq, max_bp).check(0).is_ok(),
+            "{taker_liq}"
+        );
+        assert!(
+            live_inputs(taker_liq, max_bp + 1).check(0).is_err(),
+            "{taker_liq}"
+        );
+    }
+    // 10x at the live 2% window: 2 + 1.51 × 1.02 + 1 = 4.5402%.
+    assert_eq!(
+        min_taker_liq_ratio(bound_pct(2), U256::from(5_100), 10_000, 0),
+        U256::from(45_402)
+    );
+}
+
+/// With the default 1.5% buffer the largest window is (liq − 1.51% − 1% − 1.5%) / 1.0151:
+/// 10x 2.9455%, 5x 9.8414%, 3x 19.0359%. 10x therefore fails at 3% (needs 7.0553%).
+#[test]
+fn unit_tests_v1_liquidation_rule_on_mainnet_tiers_with_default_buffer() {
+    let buffer = DEFAULT_LIQUIDATION_BUFFER_BPS;
+    assert_eq!(buffer, 150);
+    for (taker_liq, max_bp) in [(70_000, 294), (140_000, 984), (233_334, 1903)] {
+        assert!(live_inputs(taker_liq, 200).check(buffer).is_ok());
+        assert!(
+            live_inputs(taker_liq, max_bp).check(buffer).is_ok(),
+            "{taker_liq}"
+        );
+        assert!(
+            live_inputs(taker_liq, max_bp + 1).check(buffer).is_err(),
+            "{taker_liq}"
+        );
+    }
+    assert!(live_inputs(70_000, 300).check(buffer).is_err());
+    assert!(live_inputs(70_000, 400).check(buffer).is_err());
+    assert_eq!(
+        min_taker_liq_ratio(bound_pct(3), U256::from(5_100), 10_000, buffer),
+        U256::from(70_553)
+    );
+}
+
+#[test]
+fn unit_tests_v1_liquidation_buffer_env_parses() {
+    assert_eq!(parse_liquidation_buffer_bps(None), Ok(150));
+    assert_eq!(parse_liquidation_buffer_bps(Some("  ")), Ok(150));
+    assert_eq!(parse_liquidation_buffer_bps(Some("0")), Ok(0));
+    assert_eq!(parse_liquidation_buffer_bps(Some(" 200 ")), Ok(200));
+    assert_eq!(parse_liquidation_buffer_bps(Some("10000")), Ok(10_000));
+    assert!(parse_liquidation_buffer_bps(Some("10001")).is_err());
+    assert!(parse_liquidation_buffer_bps(Some("-1")).is_err());
+    assert!(parse_liquidation_buffer_bps(Some("1.5")).is_err());
+}
 
 fn word(v: u64) -> [u8; 32] {
     U256::from(v).to_be_bytes::<32>()
@@ -142,6 +368,7 @@ fn params() -> DeployV1PerpParams {
         margin_ratios_module: None,
         leverage: None,
         fees_module: None,
+        price_impact_module: None,
     }
 }
 
@@ -256,22 +483,35 @@ fn unit_tests_v1_salt_keeps_old_requests_and_separates_tiers() {
     let base = B256::repeat_byte(0xaa);
     let module = Address::repeat_byte(0x05);
     let fees = Address::repeat_byte(0xf1);
+    let window = Address::repeat_byte(0xb4);
 
     // No tier named: the salt is the base, as before.
-    assert_eq!(derive_salt(base, None, None, None), base);
+    assert_eq!(derive_salt(base, None, None, None, None), base);
     // A named MarginRatios module: the same salt as before this change.
     assert_eq!(
-        derive_salt(base, Some(module), None, None),
+        derive_salt(base, Some(module), None, None, None),
         alloy::primitives::keccak256(alloy::sol_types::SolValue::abi_encode(&(base, module)))
+    );
+    // A named Fees module: the same salt as before the price-window tier.
+    assert_eq!(
+        derive_salt(base, None, None, Some(fees), None),
+        alloy::primitives::keccak256(alloy::sol_types::SolValue::abi_encode(&(
+            base,
+            alloy::primitives::keccak256("fees"),
+            fees
+        )))
     );
 
     let salts = [
-        derive_salt(base, None, None, None),
-        derive_salt(base, Some(module), None, None),
-        derive_salt(base, None, Some(500), None),
-        derive_salt(base, None, Some(300), None),
-        derive_salt(base, None, None, Some(fees)),
-        derive_salt(base, None, Some(500), Some(fees)),
+        derive_salt(base, None, None, None, None),
+        derive_salt(base, Some(module), None, None, None),
+        derive_salt(base, None, Some(500), None, None),
+        derive_salt(base, None, Some(300), None, None),
+        derive_salt(base, None, None, Some(fees), None),
+        derive_salt(base, None, Some(500), Some(fees), None),
+        derive_salt(base, None, None, None, Some(window)),
+        derive_salt(base, None, None, Some(fees), Some(window)),
+        derive_salt(base, None, None, None, Some(fees)),
     ];
     for (i, a) in salts.iter().enumerate() {
         for b in &salts[i + 1..] {

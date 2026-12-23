@@ -465,4 +465,9 @@ pub struct DeployV1PerpForBeaconRequest {
     /// Any other value must be in `V1_FEES_ALLOWED`.
     #[serde(default)]
     pub fees_module: Option<String>,
+    /// Optional PriceImpact module (the price window, `priceImpactBound`). Omit for the
+    /// default `V1_PRICE_IMPACT_MODULE_ADDRESS`. Any other value must be in
+    /// `V1_PRICE_IMPACT_ALLOWED`. The resulting set must keep the liquidation rule.
+    #[serde(default)]
+    pub price_impact_module: Option<String>,
 }

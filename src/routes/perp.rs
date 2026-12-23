@@ -13,11 +13,12 @@ use crate::models::{
 };
 use crate::models::{
     DeployV1PerpForBeaconRequest, DeployV1PerpForBeaconResponse, V1FeesTier, V1MarginRatiosTier,
-    V1ModulesResponse,
+    V1ModulesResponse, V1PriceImpactTier,
 };
 use crate::services::perp::v1::{DeployV1PerpParams, deploy_v1_perp_for_beacon, derive_salt};
 use crate::services::perp::v1_modules::{
     candidates, leverage_label, parse_leverage, read_fee_tier, read_margin_tier,
+    read_price_impact_tier,
 };
 use crate::services::perp::{deploy_perp_for_beacon, deposit_liquidity_for_perp, perp_factory_of};
 
@@ -170,9 +171,14 @@ fn parse_u128(field: &str, raw: &str) -> Result<u128, Status> {
 /// Calls `PerpFactory.createPerp(owner, governor, modules, emaWindow, latency, salt,
 /// withdrawalConfig)` on the v1 factory with the v1 modules from the `V1_*` env vars. A
 /// request may pick the leverage tier (`leverage`, e.g. "5x", or `margin_ratios_module`
-/// from `V1_MARGIN_RATIOS_ALLOWED`) and the fee tier (`fees_module` from `V1_FEES_ALLOWED`);
-/// `GET /v1_modules` lists both. The factory reads the beacon with `latency`, so this route first checks that the beacon is
-/// younger than `latency` minus 120 s. `/deploy_perp_for_beacon` stays the old-factory path.
+/// from `V1_MARGIN_RATIOS_ALLOWED`), the fee tier (`fees_module` from `V1_FEES_ALLOWED`) and
+/// the price window (`price_impact_module` from `V1_PRICE_IMPACT_ALLOWED`); `GET /v1_modules`
+/// lists them. The resulting set must keep the liquidation rule on both sides: taker and
+/// maker liq ratio (the lower of active and pending) >= δ + (maxSwapFee + 1% protocol-fee
+/// cap) × (1 + δ) + liqFee + `V1_LIQUIDATION_BUFFER_BPS` (δ = priceImpactBound; the
+/// defaults are checked too). The factory reads the beacon with `latency`, so this route
+/// first checks that the beacon is younger than `latency` minus 120 s.
+/// `/deploy_perp_for_beacon` stays the old-factory path.
 #[openapi(tag = "Perpetual")]
 #[post("/deploy_v1_perp_for_beacon", data = "<request>")]
 pub async fn deploy_v1_perp_for_beacon_endpoint(
@@ -211,6 +217,11 @@ pub async fn deploy_v1_perp_for_beacon_endpoint(
         .as_deref()
         .map(|m| parse_address("fees_module", m))
         .transpose()?;
+    let price_impact_module = request
+        .price_impact_module
+        .as_deref()
+        .map(|m| parse_address("price_impact_module", m))
+        .transpose()?;
     let salt = match request.salt.as_deref() {
         Some(s) => FixedBytes::<32>::from_str(s).map_err(|e| {
             tracing::error!("Invalid salt '{s}': {e} (expected 32-byte hex)");
@@ -234,7 +245,13 @@ pub async fn deploy_v1_perp_for_beacon_endpoint(
                 )
                     .abi_encode(),
             );
-            derive_salt(base, margin_ratios_module, leverage, fees_module)
+            derive_salt(
+                base,
+                margin_ratios_module,
+                leverage,
+                fees_module,
+                price_impact_module,
+            )
         }
     };
     let params = DeployV1PerpParams {
@@ -250,6 +267,7 @@ pub async fn deploy_v1_perp_for_beacon_endpoint(
         margin_ratios_module,
         leverage,
         fees_module,
+        price_impact_module,
     };
     if let Err(e) = crate::services::perp::v1::validate_params(&params) {
         tracing::error!("Invalid v1 perp request: {e}");
@@ -274,6 +292,7 @@ pub async fn deploy_v1_perp_for_beacon_endpoint(
                     transaction_hash: format!("{:#x}", perp.tx_hash),
                     margin_ratios_module: format!("{:#x}", perp.margin_ratios_module),
                     fees_module: format!("{:#x}", perp.fees_module),
+                    price_impact_module: format!("{:#x}", perp.price_impact_module),
                 }),
                 message: "v1 perp deployed".to_string(),
             }))
@@ -289,9 +308,9 @@ pub async fn deploy_v1_perp_for_beacon_endpoint(
     }
 }
 
-/// Lists the MarginRatios (leverage) and Fees tiers `/deploy_v1_perp_for_beacon` accepts:
-/// the default module and each allowlisted one, with its live on-chain values. A module
-/// that cannot be read is listed with `error` set.
+/// Lists the MarginRatios (leverage), Fees and PriceImpact (price window) tiers
+/// `/deploy_v1_perp_for_beacon` accepts: the default module and each allowlisted one, with
+/// its live on-chain values. A module that cannot be read is listed with `error` set.
 #[openapi(tag = "Perpetual")]
 #[get("/v1_modules")]
 pub async fn list_v1_modules_endpoint(
@@ -360,6 +379,7 @@ pub async fn list_v1_modules_endpoint(
                 lp_volatility_scaler: Some(t.lp_volatility_scaler),
                 lp_max_fee_multiplier: Some(t.lp_max_fee_multiplier),
                 flat_lp_fee: Some(t.lp_start_fee == t.lp_target_fee),
+                max_swap_fee: Some(t.max_swap_fee),
                 error: None,
             },
             Err(e) => {
@@ -376,6 +396,33 @@ pub async fn list_v1_modules_endpoint(
                     lp_volatility_scaler: None,
                     lp_max_fee_multiplier: None,
                     flat_lp_fee: None,
+                    max_swap_fee: None,
+                    error: Some(e),
+                }
+            }
+        });
+    }
+
+    let mut price_impact = Vec::new();
+    for module in candidates(v1.price_impact_module, &v1.price_impact_allowed) {
+        let default = module == v1.price_impact_module;
+        price_impact.push(match read_price_impact_tier(read, module).await {
+            Ok(t) => V1PriceImpactTier {
+                module: format!("{module:#x}"),
+                default,
+                owner: Some(format!("{:#x}", t.owner)),
+                price_impact_bound: Some(t.bound.to_string()),
+                price_impact_bound_e6: Some(t.bound_e6()),
+                error: None,
+            },
+            Err(e) => {
+                tracing::warn!("{e}");
+                V1PriceImpactTier {
+                    module: format!("{module:#x}"),
+                    default,
+                    owner: None,
+                    price_impact_bound: None,
+                    price_impact_bound_e6: None,
                     error: Some(e),
                 }
             }
@@ -387,6 +434,7 @@ pub async fn list_v1_modules_endpoint(
         data: Some(V1ModulesResponse {
             margin_ratios,
             fees,
+            price_impact,
         }),
         message: "v1 module tiers".to_string(),
     }))
