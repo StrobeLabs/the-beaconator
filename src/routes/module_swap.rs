@@ -528,7 +528,9 @@ pub async fn swap_v1_modules(
         nonce,
     );
     // Each proposal is checked against the modules installed now, so two queued proposals
-    // for one perp could together break the liquidation rule. One at a time.
+    // for one perp could together break the liquidation rule. One at a time. Any queued call
+    // to the perp counts (a swap, a retirement's funding stop or TVL cap), so the message
+    // names a Safe transaction, not a swap.
     if mode == "propose" {
         let queued = service()?
             .queued_transactions(safe.address, safe_nonce)
@@ -538,8 +540,8 @@ pub async fn swap_v1_modules(
             return Err(refuse(
                 Status::Conflict,
                 format!(
-                    "a module swap for this perp is already queued (nonce {n}); execute or \
-                     reject it first"
+                    "a Safe transaction for this perp is already queued (nonce {n}); execute \
+                     or reject it first"
                 ),
             ));
         }

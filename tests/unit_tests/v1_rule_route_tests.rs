@@ -386,7 +386,7 @@ async fn unit_tests_v1_rule_proposal_refused_while_another_is_queued() {
     assert_eq!(err.0, Status::Conflict, "{}", err.1.message);
     assert_eq!(
         err.1.message,
-        "a module swap for this perp is already queued (nonce 6); execute or reject it first"
+        "a Safe transaction for this perp is already queued (nonce 6); execute or reject it first"
     );
     let line = request.await.unwrap();
     assert!(line.contains("executed=false"), "{line}");
