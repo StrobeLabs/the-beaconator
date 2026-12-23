@@ -23,6 +23,9 @@ alloy::sol! {
         function setFundingModule(address module) external;
         function funding() external view returns (address);
         function registered() external view returns (bool);
+        function setCapless(bool value) external;
+        function cap() external view returns (uint256);
+        function lowerTvlCap(uint256 value) external;
     }
 }
 
@@ -347,4 +350,135 @@ async fn v1_retirement_refuses_unknown_foreign_or_abdicated_perps() {
         Status::BadRequest
     );
     assert!(harness.registered().call().await.unwrap());
+}
+
+/// The cap is its own step: one exact `lowerTvlCap(0)` proposal, whatever the funding
+/// state, and nothing to do once the cap reads zero.
+#[tokio::test]
+#[ignore = "requires Anvil and compiled Solidity fixtures"]
+async fn v1_retirement_caps_tvl_as_its_own_step() {
+    let anvil = AnvilManager::new().await;
+    let provider = ProviderBuilder::new()
+        .wallet(EthereumWallet::from(anvil.deployer_signer()))
+        .connect_http(anvil.rpc_url().parse().unwrap());
+    install_zero_module(&provider).await;
+    let perp = deploy_harness(&provider).await;
+    let harness = Harness::new(perp, &provider);
+    let app = harness_app(anvil.rpc_url(), perp).await;
+    let state = State::from(&app);
+
+    let plan = call(state, request(perp, RetirementIntent::Cap))
+        .await
+        .unwrap();
+    assert_eq!(plan.step, "cap_tvl");
+    assert!(!plan.tvl_capped && !plan.funding_stopped && !plan.includes_beacon);
+    assert_eq!(plan.tvl_cap, Some(U256::MAX.to_string()));
+    assert!(plan.proposal_hash.is_some());
+    // The cap and the funding stop are different calls, so different hashes.
+    let funding = call(state, request(perp, RetirementIntent::Funding))
+        .await
+        .unwrap();
+    assert_ne!(funding.proposal_hash, plan.proposal_hash);
+    assert!(!funding.tvl_capped);
+
+    // A status read reports the step and builds nothing.
+    let mut observe = request(perp, RetirementIntent::Cap);
+    observe.nonce = None;
+    observe.status_only = true;
+    let observed = call(state, observe).await.unwrap();
+    assert_eq!(observed.step, "cap_tvl");
+    assert!(observed.nonce.is_none() && observed.proposal_hash.is_none());
+
+    let mut wrong = request(perp, RetirementIntent::Cap);
+    wrong.propose = true;
+    wrong.expected_hash = Some(format!("0x{}", "00".repeat(32)));
+    assert_eq!(call(state, wrong).await.unwrap_err(), Status::Conflict);
+    // The exact hash simulates as the Safe and reaches the (unreachable) service.
+    let mut propose = request(perp, RetirementIntent::Cap);
+    propose.propose = true;
+    propose.expected_hash = plan.proposal_hash.clone();
+    assert_eq!(call(state, propose).await.unwrap_err(), Status::BadGateway);
+
+    // The Safe executes the cap.
+    as_safe(
+        anvil.rpc_url(),
+        perp,
+        perp,
+        Harness::lowerTvlCapCall { value: U256::ZERO }.abi_encode(),
+    )
+    .await;
+    assert_eq!(harness.cap().call().await.unwrap(), U256::ZERO);
+    let capped = call(state, request(perp, RetirementIntent::Cap))
+        .await
+        .unwrap();
+    assert_eq!(capped.step, "tvl_capped");
+    assert!(capped.tvl_capped && capped.proposal_hash.is_none());
+    assert_eq!(capped.tvl_cap, Some("0".into()));
+    // Every intent reports the cap; the funding stop is still ahead.
+    let retire = call(state, retire(perp, true)).await.unwrap();
+    assert_eq!(retire.step, "stop_funding");
+    assert!(retire.tvl_capped);
+}
+
+/// A perp that predates the cap reports it as unavailable and proposes nothing; an
+/// abdicated cap setter is refused.
+#[tokio::test]
+#[ignore = "requires Anvil and compiled Solidity fixtures"]
+async fn v1_retirement_cap_refuses_capless_or_abdicated_perps() {
+    let anvil = AnvilManager::new().await;
+    let provider = ProviderBuilder::new()
+        .wallet(EthereumWallet::from(anvil.deployer_signer()))
+        .connect_http(anvil.rpc_url().parse().unwrap());
+    install_zero_module(&provider).await;
+    let perp = deploy_harness(&provider).await;
+    let harness = Harness::new(perp, &provider);
+    let app = harness_app(anvil.rpc_url(), perp).await;
+    let state = State::from(&app);
+
+    harness
+        .setCapless(true)
+        .send()
+        .await
+        .unwrap()
+        .get_receipt()
+        .await
+        .unwrap();
+    let unavailable = call(state, request(perp, RetirementIntent::Cap))
+        .await
+        .unwrap();
+    assert_eq!(unavailable.step, "cap_unavailable");
+    assert!(!unavailable.tvl_capped && unavailable.tvl_cap.is_none());
+    assert!(unavailable.proposal_hash.is_none());
+    // The other steps still work on such a perp.
+    let funding = call(state, retire(perp, true)).await.unwrap();
+    assert_eq!(funding.step, "stop_funding");
+    assert!(funding.proposal_hash.is_some() && funding.tvl_cap.is_none());
+
+    harness
+        .setCapless(false)
+        .send()
+        .await
+        .unwrap()
+        .get_receipt()
+        .await
+        .unwrap();
+    harness
+        .setDisabled(true)
+        .send()
+        .await
+        .unwrap()
+        .get_receipt()
+        .await
+        .unwrap();
+    assert_eq!(
+        call(state, request(perp, RetirementIntent::Cap))
+            .await
+            .unwrap_err(),
+        Status::Conflict
+    );
+    // A status read still reports the step: the Delist tab polls it.
+    let mut observe = request(perp, RetirementIntent::Cap);
+    observe.nonce = None;
+    observe.status_only = true;
+    assert_eq!(call(state, observe).await.unwrap().step, "cap_tvl");
 }

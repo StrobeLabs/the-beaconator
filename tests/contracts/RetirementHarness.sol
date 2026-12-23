@@ -46,6 +46,19 @@ contract RetirementHarness {
         owners[0] = address(this);
         owners[1] = owner;
     }
+    // v1 TVL cap: owner-only and lower-only. A capless harness plays a perp that
+    // predates the cap, whose tvlCap() reverts.
+    uint256 public cap = type(uint256).max;
+    bool public capless;
+    function setCapless(bool value) external { capless = value; }
+    function tvlCap() external view returns (uint256) {
+        require(!capless);
+        return cap;
+    }
+    function lowerTvlCap(uint256 value) external {
+        require(msg.sender == owner && value < cap);
+        cap = value;
+    }
     function isBeaconRegistered(address) external view returns (bool) { return registered; }
     function unregisterBeacon(address) external { require(msg.sender == owner); registered = false; }
 }
