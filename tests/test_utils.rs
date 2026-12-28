@@ -1065,85 +1065,6 @@ pub fn create_mock_provider_with_network_error() -> Arc<the_beaconator::AlloyPro
     Arc::new(provider)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn test_anvil_manager() {
-        #[allow(deprecated)]
-        let anvil = AnvilManager::get_or_create().await;
-        assert_eq!(anvil.chain_id, 31337);
-        assert!(!anvil.accounts.is_empty());
-
-        // Test that we can create signers
-        let signer = anvil.deployer_signer();
-        assert_ne!(signer.address(), Address::ZERO);
-    }
-
-    #[tokio::test]
-    async fn test_abi_loading() {
-        let beacon_abi = load_test_abi("Beacon");
-        assert!(!beacon_abi.functions.is_empty());
-
-        // perpcity-contracts@v0.1.0: PerpManager replaced by Perp + PerpFactory.
-        let perp_factory_abi = load_test_abi("PerpFactory");
-        assert!(!perp_factory_abi.functions.is_empty());
-        let perp_abi = load_test_abi("Perp");
-        assert!(!perp_abi.functions.is_empty());
-    }
-
-    #[tokio::test]
-    async fn test_app_state_creation() {
-        #[allow(deprecated)]
-        let app_state = create_test_app_state().await;
-        assert_ne!(app_state.wallets.signer_address, Address::ZERO);
-        assert_ne!(app_state.contracts.ecdsa_verifier_factory, Address::ZERO);
-        assert_ne!(app_state.contracts.perp_factory, Address::ZERO);
-    }
-
-    #[tokio::test]
-    async fn test_test_deployment() {
-        #[allow(deprecated)]
-        let anvil = AnvilManager::get_or_create().await;
-        let deployment = TestDeployment::deploy(&anvil).await;
-        assert!(deployment.is_ok());
-
-        let deployment = deployment.unwrap();
-        assert_ne!(deployment.beacon_factory, Address::ZERO);
-        assert_ne!(deployment.beacon_registry, Address::ZERO);
-        assert_ne!(deployment.perp_factory, Address::ZERO);
-    }
-
-    #[tokio::test]
-    async fn test_blockchain_utilities() {
-        #[allow(deprecated)]
-        let app_state = create_test_app_state().await;
-
-        // Test block number
-        let block_number = TestUtils::get_block_number(&app_state.provider.read_provider).await;
-        assert!(block_number.is_ok());
-
-        // Test balance
-        let balance = TestUtils::get_balance(
-            &app_state.provider.read_provider,
-            app_state.wallets.signer_address,
-        )
-        .await;
-        assert!(balance.is_ok());
-        let balance = balance.unwrap();
-        assert!(balance > U256::ZERO);
-    }
-
-    #[tokio::test]
-    async fn test_contract_deployment_mock() {
-        let result = mock_contract_deployment("Beacon").await;
-        assert_ne!(result.address, Address::ZERO);
-        assert!(!result.transaction_hash.is_empty());
-        assert!(result.gas_used > 0);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Anvil fork tier (real deployed contracts)
 // ---------------------------------------------------------------------------
@@ -1416,4 +1337,83 @@ pub async fn adopt_ownership(
         .raw_request("anvil_stopImpersonatingAccount".into(), (owner,))
         .await
         .expect("stop impersonating owner");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_anvil_manager() {
+        #[allow(deprecated)]
+        let anvil = AnvilManager::get_or_create().await;
+        assert_eq!(anvil.chain_id, 31337);
+        assert!(!anvil.accounts.is_empty());
+
+        // Test that we can create signers
+        let signer = anvil.deployer_signer();
+        assert_ne!(signer.address(), Address::ZERO);
+    }
+
+    #[tokio::test]
+    async fn test_abi_loading() {
+        let beacon_abi = load_test_abi("Beacon");
+        assert!(!beacon_abi.functions.is_empty());
+
+        // perpcity-contracts@v0.1.0: PerpManager replaced by Perp + PerpFactory.
+        let perp_factory_abi = load_test_abi("PerpFactory");
+        assert!(!perp_factory_abi.functions.is_empty());
+        let perp_abi = load_test_abi("Perp");
+        assert!(!perp_abi.functions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_app_state_creation() {
+        #[allow(deprecated)]
+        let app_state = create_test_app_state().await;
+        assert_ne!(app_state.wallets.signer_address, Address::ZERO);
+        assert_ne!(app_state.contracts.ecdsa_verifier_factory, Address::ZERO);
+        assert_ne!(app_state.contracts.perp_factory, Address::ZERO);
+    }
+
+    #[tokio::test]
+    async fn test_test_deployment() {
+        #[allow(deprecated)]
+        let anvil = AnvilManager::get_or_create().await;
+        let deployment = TestDeployment::deploy(&anvil).await;
+        assert!(deployment.is_ok());
+
+        let deployment = deployment.unwrap();
+        assert_ne!(deployment.beacon_factory, Address::ZERO);
+        assert_ne!(deployment.beacon_registry, Address::ZERO);
+        assert_ne!(deployment.perp_factory, Address::ZERO);
+    }
+
+    #[tokio::test]
+    async fn test_blockchain_utilities() {
+        #[allow(deprecated)]
+        let app_state = create_test_app_state().await;
+
+        // Test block number
+        let block_number = TestUtils::get_block_number(&app_state.provider.read_provider).await;
+        assert!(block_number.is_ok());
+
+        // Test balance
+        let balance = TestUtils::get_balance(
+            &app_state.provider.read_provider,
+            app_state.wallets.signer_address,
+        )
+        .await;
+        assert!(balance.is_ok());
+        let balance = balance.unwrap();
+        assert!(balance > U256::ZERO);
+    }
+
+    #[tokio::test]
+    async fn test_contract_deployment_mock() {
+        let result = mock_contract_deployment("Beacon").await;
+        assert_ne!(result.address, Address::ZERO);
+        assert!(!result.transaction_hash.is_empty());
+        assert!(result.gas_used > 0);
+    }
 }
