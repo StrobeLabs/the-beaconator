@@ -24,10 +24,15 @@ on:
 permissions:
   contents: read
 
+# Keep these equal to the env in ci.yml: every CARGO_* and RUST* variable is part
+# of the rust-cache key, and this workflow restores the cache CI saves.
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
   CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+  RUSTUP_MAX_RETRIES: 10
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
   fork-tests:
@@ -39,9 +44,9 @@ jobs:
           - 6379:6379
         options: >-
           --health-cmd "redis-cli ping"
-          --health-interval 10s
+          --health-interval 1s
           --health-timeout 5s
-          --health-retries 5
+          --health-retries 50
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
 
@@ -60,8 +65,10 @@ jobs:
       - name: Cache Rust dependencies and build
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: "ci-fork"
-          save-if: true
+          # Restore only. Saved by ci.yml's unit-tests job on main; a cache
+          # saved here would be visible to this pull request alone.
+          shared-key: "ci-test-2"
+          save-if: false
 
       - name: Cache Foundry
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
